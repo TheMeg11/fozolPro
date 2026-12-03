@@ -39,9 +39,9 @@ bot_sender.py — v5.1: کنترل نرخ ارسال بله با «اولویت�
   • ۴۰۳ (کاربر ربات را بلاک کرده) و ۴۰۰ هرگز تلاش مجدد نمی‌شوند.
 
 تنظیمات (همهٔ متغیرهای محیطی؛ پیش‌فرض‌ها زیر سقف رسمی بله‌اند):
-  SEND_GATE_RATE_PER_SEC=2.0      نرخ کل پیام‌سازها (پاسخ تعاملی + اعلان + پخش)
+  SEND_GATE_RATE_PER_SEC=2.8      نرخ کل پیام‌سازها (پاسخ تعاملی + اعلان + پخش)
   SEND_GATE_BURST=3               ظرف لحظه‌ای
-  SEND_BULK_RATE_PER_SEC=1.0      سقف نرخ لِین پخش همگانی (زیر نرخ پایهٔ بله)
+  SEND_BULK_RATE_PER_SEC=2.5      سقف نرخ لِین پخش همگانی (زیر نرخ پایهٔ بله)
   SEND_GATE_EDIT_RATE_PER_SEC=4   نرخ ادیت/حذف/تایپینگ
   SEND_GATE_PER_CHAT_SEC=1.0      حداقل فاصلهٔ دو پیام جدید به یک چت
   SEND_INLINE_MAX_WAIT=10         بودجهٔ انتظار پاسخ تعاملی (ثانیه)
@@ -49,6 +49,13 @@ bot_sender.py — v5.1: کنترل نرخ ارسال بله با «اولویت�
   SEND_429_MAX_RETRIES=4          سقف تلاش مجدد هر فراخوانی
   SEND_429_MAX_PAUSE=120          سقف توقف سراسری به‌خاطر یک 429 (ثانیه)
   SEND_GATE_429_COOLDOWN=60       طول پنجرهٔ سردی (ثانیه)
+
+v5.5: سقف‌ها به حداکثر منطقی بالا رفتند (گیت کل ۲.۸ و لِین پخش ۲.۵ پیام/ثانیه — هر دو
+زیر نرخ پایهٔ رسمی بله، ۳ پیام/ثانیه). گیت تمام مسئولیت کنترل نرخ + مدیریت ۴۲۹
+(توقف سراسری، سردکردن تطبیقی، بازیابی) را بر عهده دارد، بنابراین افزایش نرخ همزمان با
+حذف مکث‌های تکراری در مسیرهای پخش، سرعت پخش را بدون خطر غرق‌شدن در ۴۲۹ افزایش می‌دهد.
+سرعت هر دو لِین هم از پنل ادمین (جدول settings) قابل تنظیم است — fn set_gate_rate /
+set_bulk_rate تغییر لحظاتی دارند و در استارت‌آپ از مقدار ذخیره‌شده بازسازی می‌شوند.
 """
 from __future__ import annotations
 
@@ -79,9 +86,12 @@ def _env_int(name: str, default: int) -> int:
 
 
 # ─── تنظیمات (پیش‌فرض = زیر سقف رسمی بله) ───
-RATE_PER_SEC = max(0.5, _env_float("SEND_GATE_RATE_PER_SEC", 2.0))            # پیام/ثانیه (کل)
+# v5.5: حداکثر منطقی — گیت کل ۲.۸ و لِین پخش ۲.۵ پیام/ثانیه (سقف رسمی بله: ۳/ثانیه).
+MAX_GATE_RATE = 2.9    # سقف مطلق گیت کل — همیشه زیر نرخ پایهٔ رسمی بله
+MAX_BULK_RATE = 2.8    # سقف مطلق لِین پخش
+RATE_PER_SEC = max(0.5, min(MAX_GATE_RATE, _env_float("SEND_GATE_RATE_PER_SEC", 2.8)))   # پیام/ثانیه (کل)
 BURST = max(1, _env_int("SEND_GATE_BURST", 3))
-BULK_RATE_PER_SEC = max(0.2, _env_float("SEND_BULK_RATE_PER_SEC", 1.0))
+BULK_RATE_PER_SEC = max(0.2, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_PER_SEC", 2.5)))
 EDIT_RATE_PER_SEC = max(1.0, _env_float("SEND_GATE_EDIT_RATE_PER_SEC", 4.0))
 EDIT_BURST = max(1, _env_int("SEND_GATE_EDIT_BURST", 4))
 PER_CHAT_SEC = max(0.0, _env_float("SEND_GATE_PER_CHAT_SEC", 1.0))            # فاصلهٔ هر چت
@@ -293,9 +303,55 @@ class _Gate:
                 "waiting": dict(self._waiting),
             }
 
+    def set_base_rate(self, rate: float) -> float:
+        """تنظیم نرخ پایه در زمان اجرا (از پنل ادمین). دائمی تحت قفل — رفتار پردازش
+        در حال انجام تغییر نمی‌کند، فقط نرخ شارژ توکن عوض می‌شود. مقادیر نامعتبر
+        به سقف/کف محدود می‌شوند. مقدار جدید را برمی‌گرداند."""
+        v = float(rate)
+        if not (v == v) or v < 0.5 or v > MAX_GATE_RATE:  # v != v → NaN
+            v = max(0.5, min(MAX_GATE_RATE, v if v == v else self._base_rate))
+        with self._cond:
+            self._base_rate = float(v)
+            self._cond.notify_all()
+            return self._base_rate
+
+    def set_bulk_rate(self, rate: float) -> float:
+        """تنظیم نرخ لِین پخش در زمان اجرا (از پنل ادمین). مقادیر نامعتبر محدود می‌شوند."""
+        v = float(rate)
+        if not (v == v) or v < 0.2 or v > MAX_BULK_RATE:
+            v = max(0.2, min(MAX_BULK_RATE, v if v == v else self._bulk_base))
+        with self._cond:
+            self._bulk_base = float(v)
+            self._cond.notify_all()
+            return self._bulk_base
+
 
 _gate = _Gate(RATE_PER_SEC, BURST, BULK_RATE_PER_SEC)
 _light_gate = _Gate(EDIT_RATE_PER_SEC, EDIT_BURST, BULK_RATE_PER_SEC)
+
+
+def set_gate_rate(rate: float) -> float:
+    """تنظیم نرخ کل پیام‌سازها (پیام/ثانیه) از پنل ادمین —فوراً لحظتی اعمال می‌شود."""
+    return _gate.set_base_rate(rate)
+
+
+def set_bulk_rate(rate: float) -> float:
+    """تنظیم نرخ لِین پخش همگانی (پیام/ثانیه) از پنل ادمین —فوراً لحظتی اعمال می‌شود.
+    هر دو گیت (عملی + سبک) همگام تنظیم می‌شوند."""
+    v = _gate.set_bulk_rate(rate)
+    _light_gate.set_bulk_rate(v)
+    return v
+
+
+def sender_speed() -> dict:
+    """وضعیت فعلی نرخ‌ها — برای نمایش در پنل ادمین."""
+    return {
+        "gate_rate_per_sec": round(_gate._base_rate, 2),
+        "bulk_rate_per_sec": round(_gate._bulk_base, 2),
+        "max_gate_rate": MAX_GATE_RATE,
+        "max_bulk_rate": MAX_BULK_RATE,
+        "factor": round(_gate._factor, 2),
+    }
 
 
 class _ChatPacer:

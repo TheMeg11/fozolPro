@@ -2967,6 +2967,7 @@
         w.appendChild(h('div', { class: 'card' }, h('div', { class: 'card-title' }, icon('eye'), 'پیش‌نمایش'), preview));
         w.appendChild(h('div', { class: 'alert mt-12' }, icon('image'), h('div', null, 'پخش عکس، ویدیو یا فایل از داخل چت ربات انجام می‌شود. ', h('a', { href: '#', onclick: function (e) { e.preventDefault(); Platform.openBot('broadcast'); } }, 'باز کردن در بله ←'))));
         w.appendChild(adCard());
+        w.appendChild(speedCard());
         if (job) w.appendChild(jobCard(job));
         if (d.jobs.length) {
           w.appendChild(SectionTitle('ارسال‌های اخیر'));
@@ -3006,6 +3007,36 @@
           h('div', { class: 'btn-row mt-8' },
             h('button', { class: 'btn btn-ghost btn-sm', onclick: function () { go('preview'); } }, icon('eye'), 'نمونه به چت من'),
             h('button', { class: 'btn btn-primary btn-sm', onclick: function () { go('send'); } }, icon('send'), 'تأیید و ارسال به همه')));
+      }
+      /* v5.5: تنظیم سرعت ارسال — گیت کل + لِین پخش، هر دو زیر سقف رسمی بله (۳ پیام/ثانیه) */
+      function speedCard() {
+        var sp = (meta && meta.speed) || {};
+        var g = sp.gate_rate_per_sec != null ? sp.gate_rate_per_sec : 2.8;
+        var b = sp.bulk_rate_per_sec != null ? sp.bulk_rate_per_sec : 2.5;
+        var gi = h('input', { class: 'input ltr', type: 'number', step: '0.1', min: '0.5', max: '2.9', value: g });
+        var bi = h('input', { class: 'input ltr', type: 'number', step: '0.1', min: '0.2', max: '2.8', value: b });
+        function apply() {
+          var gv = parseFloat(gi.value), bv = parseFloat(bi.value);
+          if (!(gv >= 0.5 && gv <= 2.9)) { toast('نرخ کل باید بین ۰.۵ تا ۲.۹ پیام/ثانیه باشد', 'error'); return; }
+          if (!(bv >= 0.2 && bv <= 2.8)) { toast('نرخ پخش باید بین ۰.۲ تا ۲.۸ پیام/ثانیه باشد', 'error'); return; }
+          confirmDialog({ title: 'تنظیم سرعت ارسال', text: 'نرخ کل «' + gv + '» و نرخ پخش «' + bv + '» پیام/ثانیه تنظیم می‌شود. هر دو زیر سقف رسمی بله (۳ پیام/ثانیه) و با مدیریت خودکار ۴۲۹ محافظت می‌شوند.', ok: 'تأیید و اعمال', icon: 'bolt' }).then(function (ok) {
+            if (!ok) return;
+            withLoading(gi, api('/admin/broadcast/speed', { method: 'POST', body: { gate_rate_per_sec: gv, bulk_rate_per_sec: bv } })).then(function () {
+              toast('سرعت ارسال بروز شد', 'success');
+              Cache.del('admin:bmeta');
+              ctx.reload();
+            }, function (e) { toast(errMsg(e), 'error'); });
+          });
+        }
+        return h('div', { class: 'card mt-12' },
+          h('div', { class: 'card-title' }, icon('bolt'), 'سرعت ارسال'),
+          h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'تابع مینی‌اپ و ربات یک ربات است؛ گیت مرکزی bot_sender با مدیریت خودکار ۴۲۹، توقف سراسری و سردکردن تطبیقی از ربات محافظت می‌کند. هر دو نرخ زیر سقف رسمی بله (۳ پیام/ثانیه) می‌مانند.'),
+          h('div', { class: 'row' },
+            h('div', { class: 'field' }, h('label', null, 'نرخ کل (گیت اصلی)'), gi, h('div', { class: 'hint' }, '۰.۵ – ۲.۹ پیام/ثانیه')),
+            h('div', { class: 'field' }, h('label', null, 'نرخ پخش همگانی'), bi, h('div', { class: 'hint' }, '۰.۲ – ۲.۸ پیام/ثانیه'))),
+          h('div', { class: 'btn-row mt-8' },
+            h('button', { class: 'btn btn-primary btn-sm', onclick: apply }, icon('check'), 'اعمال سرعت'),
+            h('span', { class: 'small muted' }, sp.applied ? 'وضعیت فعلی: ' + sp.applied.gate_rate_per_sec + ' / ' + sp.applied.bulk_rate_per_sec + ' پیام/ثانیه' : '')));
       }
       function send() {
         confirmDialog({ title: 'ارسال پیام همگانی', text: 'پیام برای ' + fa(meta.counts[target]) + ' کاربر ارسال می‌شود. این کار قابل لغو نیست.', ok: 'ارسال کن', icon: 'megaphone' }).then(function (ok) {

@@ -161,6 +161,12 @@ class BroadcastIn(BaseModel):
     target: Literal["all", "vip", "free"] = "all"
 
 
+class BroadcastSpeedIn(BaseModel):
+    # v5.5: سرعت ارسال قابل تنظیم از پنل ادمین — هر دو زیر سقف نرخ پایهٔ رسمی بله
+    gate_rate_per_sec: float = Field(ge=0.5, le=2.9)
+    bulk_rate_per_sec: float = Field(ge=0.2, le=2.8)
+
+
 class ChatSendIn(BaseModel):
     token: str = Field(min_length=4, max_length=64)
     text: str = Field(min_length=1, max_length=1000)
@@ -652,6 +658,16 @@ def create_app(bot: Any = None) -> FastAPI:
     @app.post("/api/admin/broadcast")
     def a_broadcast(body: BroadcastIn, _: dict = Depends(admin_user)):
         return ok(admin_svc.start_broadcast(body.text, body.target))
+
+    # v5.5: سرعت ارسال قابل تنظیم از پنل ادمین (گیت کل + لِین پخش) — قبل از {job_id}،
+    # چون مسیر /api/admin/broadcast/speed در فیلتر {job_id} حبس می‌شد.
+    @app.get("/api/admin/broadcast/speed")
+    def a_bspeed(_: dict = Depends(admin_user)):
+        return ok(admin_svc.broadcast_speed())
+
+    @app.post("/api/admin/broadcast/speed")
+    def a_bspeed_set(body: BroadcastSpeedIn, _: dict = Depends(admin_user)):
+        return ok(admin_svc.set_broadcast_speed(body.gate_rate_per_sec, body.bulk_rate_per_sec))
 
     @app.get("/api/admin/broadcast/{job_id}")
     def a_bstatus(job_id: str, _: dict = Depends(admin_user)):

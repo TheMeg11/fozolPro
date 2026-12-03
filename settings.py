@@ -78,8 +78,11 @@ CSP: str = _get(
     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'",
 )
 SUPPORT_NOTIFY_ADMIN: bool = _get("SUPPORT_NOTIFY_ADMIN", "1") == "1"
-# v5.0: فاصلهٔ بین پیام‌های پخش مینی‌اپ — ۰.۰۶→۰.۳۵ ثانیه (~۲.۸/ثانیه، زیر نرخ پایهٔ بله)
-BROADCAST_DELAY_SEC: float = float(_get("BROADCAST_DELAY_SEC", "0.35"))
+# v5.5: این متغیر legacy شد — کنترل نرخ کاملاً در گیت مرکزی bot_sender (با مدیریت ۴۲۹،
+# توقف سراسری و سردکردن تطبیقی) انجام می‌شود و از پنل ادمین قابل تنظیم است. مکث
+# تک‌پیامي در حلقه‌های پخش حذف شد؛ متغیر برای سازگاری با қоршаған deployment نگه داشته
+# شده وค่า آن دیگر تاثیری در سرعت ندارد.
+BROADCAST_DELAY_SEC: float = float(_get("BROADCAST_DELAY_SEC", "0.05"))
 XP_PER_SNOOP: int = _int("XP_PER_SNOOP", 5)
 FREE_MAX_TRAPS: int = _int("FREE_MAX_TRAPS", 1)
 VIP_MAX_TRAPS: int = _int("VIP_MAX_TRAPS", 10)
