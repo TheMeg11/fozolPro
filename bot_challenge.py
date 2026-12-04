@@ -12,9 +12,12 @@ import time
 
 import jdatetime
 
+import bot_sender
+from services import challenge
+
 logger = logging.getLogger("bot_challenge")
 # ─── اشیاء تزریق‌شده از main.py در زمان import (الگوی bind — کد منتقل‌شده دست‌نخورده) ───
-_BIND_KEYS = ['bot', 'db', 'texts', 'types', 'logger', 'ADMIN_ID', 'TEHRAN_TZ', 'to_persian_digits', 'to_persian_int', 'escape_md', 'fmt_amount_toman', '_broadcast_to_all_users', 'get_user_display', 'ApiTelegramException', 'sanitize_name', 'crown_name']
+_BIND_KEYS = ['bot', 'db', 'texts', 'types', 'logger', 'ADMIN_ID', 'TEHRAN_TZ', 'to_persian_digits', 'to_persian_int', 'escape_md', 'fmt_amount_toman', 'get_user_display', 'ApiTelegramException', 'sanitize_name', 'crown_name']
 
 
 def _bind(ns: dict) -> None:
@@ -31,25 +34,37 @@ def _challenge_now_tehran():
 def get_challenge_status():
     return db.get_setting("challenge_status", "") or ""
 
-def _broadcast_to_all_users(text, markup=None):
-    """ارسال پیام به همهٔ کاربران واجد شرایط (سازگار با 403).
-    v5.5: وقفهٔ بین پیام‌ها ۰.۴→۰.۰۵ ثانیه — گیت سراسری bot_sender با مدیریت ۴۲۹
-    نرخ را به‌صورت مرکزی و زیر سقف پایهٔ بله (۳/ثانیه) تضمین می‌کند."""
+def _broadcast_to_all_users(text, markup=None, challenge_id=None, statuses=("scheduled", "active")):
+    """Bulk delivery; challenge messages stop on cancellation/replacement/phase change.
+
+    The sender guard also runs after pacing/429 waits, immediately before the
+    actual request. A request already accepted by Bale cannot be recalled.
+    Non-challenge broadcasts (e.g. daily reports) remain unaffected.
+    """
+    def allowed():
+        return challenge_id is None or challenge.is_current(challenge_id, statuses)
+
     sent = 0
-    for uid in db.get_broadcast_targets():
-        try:
-            bot.send_message(uid, text, reply_markup=markup)
-            sent += 1
-        except ApiTelegramException as e:
-            if e.error_code == 403:
-                try:
-                    db.mark_user_blocked_bot(uid)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        time.sleep(0.05)
+    with bot_sender.priority(bot_sender.BULK), bot_sender.send_guard(allowed):
+        for uid in db.get_broadcast_targets():
+            if not allowed():
+                break
+            try:
+                bot.send_message(uid, text, reply_markup=markup)
+                sent += 1
+            except bot_sender.SendCancelled:
+                break
+            except ApiTelegramException as e:
+                if e.error_code == 403:
+                    try:
+                        db.mark_user_blocked_bot(uid)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            time.sleep(0.05)
     return sent
+
 
 def _challenge_utcnow():
     """اکنون به UTC — بدون timezone (سازگار با فرمت clicked_at دیتابیس)."""
@@ -186,42 +201,28 @@ def _challenge_motivation_text(user_id):
         logger.error("challenge motivation error: %s", e)
         return ""
 
-def _challenge_start_challenge_preview(hours, prize_days):
-    """v3.18: محاسبهٔ پنجرهٔ شمارش بدون ذخیره (برای مرحلهٔ تأیید ادمین).
-    خروجی: (start_utc_str, end_utc_str, count_start_fa, end_fa)"""
-    now_t = _challenge_now_tehran()
-    start_teh = now_t.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=1)
-    end_teh = start_teh + datetime.timedelta(hours=int(hours))
-    start_utc = start_teh.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    end_utc = end_teh.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    count_start_fa = "فردا ساعت ۰۰:۰۰"
-    end_fa = to_persian_digits(end_teh.strftime("%Y-%m-%d ساعت %H:%M"))
-    return start_utc.strftime(_CHAL_FMT), end_utc.strftime(_CHAL_FMT), count_start_fa, end_fa
+def _challenge_start_challenge_preview(hours, prize_days, start_time="00:00"):
+    """Preview tomorrow's counting window at the chosen Tehran time."""
+    start_s, end_s, start_teh, end_teh = challenge.window(_challenge_now_tehran(), hours, start_time)
+    return (start_s, end_s,
+            to_persian_digits(start_teh.strftime("%Y-%m-%d ساعت %H:%M")),
+            to_persian_digits(end_teh.strftime("%Y-%m-%d ساعت %H:%M")))
 
-def _challenge_start_challenge(hours, prize_days):
-    """v3.18: راه‌اندازی چالش — اعلانِ شروع را جداگانه ارسال می‌کنیم.
-    شمارش از ۰۰:۰۰ فردا (تهران) و پایان = شروع + hours ساعت.
-    خروجی: (start_utc_str, end_utc_str, count_start_fa, end_fa)"""
-    now_t = _challenge_now_tehran()
-    start_teh = now_t.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=1)
-    end_teh = start_teh + datetime.timedelta(hours=int(hours))
-    start_utc = start_teh.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    end_utc = end_teh.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    start_s, end_s = start_utc.strftime(_CHAL_FMT), end_utc.strftime(_CHAL_FMT)
-    db.set_setting("challenge_start_utc", start_s)
-    db.set_setting("challenge_end_utc", end_s)
-    db.set_setting("challenge_hours", int(hours))
-    db.set_setting("challenge_reward_days", int(prize_days))
-    # v4.6: چالشِ ساخته‌شده از جریان ربات همیشه جایزهٔ VIP دارد — نوع/مبلغ پاکت و متن اعلان قبلی پاک می‌شود
-    db.set_setting("challenge_reward_type", "vip")
-    db.set_setting("challenge_reward_amount", 0)
-    db.set_setting("challenge_announce_text", "")
-    db.set_setting("challenge_announce_pending", "0")
-    db.set_setting("challenge_date", start_teh.date().isoformat())
-    db.set_setting("challenge_status", "scheduled")
-    count_start_fa = "فردا ساعت ۰۰:۰۰"
-    end_fa = to_persian_digits(end_teh.strftime("%Y-%m-%d ساعت %H:%M"))
-    return start_s, end_s, count_start_fa, end_fa
+
+def _challenge_start_challenge(hours, prize_days, start_time="00:00"):
+    """Create an inline-panel challenge atomically, using the shared lifecycle."""
+    start_time = challenge.normalize_start_time(start_time)
+    preview = _challenge_start_challenge_preview(hours, prize_days, start_time)
+    start_s, end_s = preview[:2]
+    start_teh = datetime.datetime.strptime(start_s, _CHAL_FMT).replace(tzinfo=datetime.timezone.utc).astimezone(TEHRAN_TZ)
+    challenge.schedule({
+        "challenge_start_utc": start_s, "challenge_end_utc": end_s,
+        "challenge_start_time": start_time, "challenge_hours": int(hours),
+        "challenge_reward_days": int(prize_days), "challenge_reward_type": "vip",
+        "challenge_reward_amount": 0, "challenge_announce_text": "",
+        "challenge_announce_pending": "1", "challenge_date": start_teh.date().isoformat(),
+    })
+    return preview
 
 def _challenge_prize_for_rank(rank, reward_days):
     """v3.24.2: جایزهٔ هر رتبه — اول کامل، دوم ۶۰٪، سوم ۳۰٪ (گرد به پایین، حداقل ۱ روز)."""
@@ -296,16 +297,22 @@ def _challenge_prize_dict(reward_days):
         "prize_block": _challenge_prize_block_text(),
     }
 
-def _challenge_finish_and_settle():
+def _challenge_finish_and_settle(challenge_id=None):
     """v3.18 → v3.24.2 → v4.6: پایان چالش + تسویه.
     جایزهٔ VIP: رتبهٔ ۱ کامل، رتبهٔ ۲ ۶۰٪، رتبهٔ ۳ ۳۰٪ — هم‌امتیازها جایزهٔ همان رتبه را می‌گیرند.
     جایزهٔ پاکت (envelope): هیچ VIP فعال نمی‌شود؛ برندگان اعلام و لیست توزیع دستی برای ادمین فرستاده می‌شود.
     امتیاز صفر جایزه ندارد. خروجی: متن اعلام نتایج (برای اطلاع ادمین)."""
-    win = _challenge_window()
-    rtype = _challenge_reward_type()
-    reward_days = db.get_setting_int("challenge_reward_days", 3)
-    reward_amount = db.get_setting_int("challenge_reward_amount", 0)
-    if win:
+    state = challenge.snapshot()
+    token = challenge_id or challenge.run_id(state)
+    # Claim once before granting prizes. A stale tick must never overwrite a
+    # cancellation (or settle a newly-created challenge).
+    if not challenge.claim_settlement(token):
+        return ""
+    win = (state.get("challenge_start_utc"), state.get("challenge_end_utc"))
+    rtype = state.get("challenge_reward_type") or "vip"
+    reward_days = int(state.get("challenge_reward_days") or 3)
+    reward_amount = int(state.get("challenge_reward_amount") or 0)
+    if all(win):
         rows = db.get_top_hunters_window(win[0], win[1], 100)
     else:
         rows = []
@@ -350,13 +357,17 @@ def _challenge_finish_and_settle():
                 winner_lines = "\n".join(
                     ("🥇 " if rk == 1 else "🥈 " if rk == 2 else "🥉 ") + f"{nm} (id{to_persian_digits(uid)}) — پاکت {_challenge_money_fa(am)} تومان"
                     for rk, rows_by in payout.items() for (nm, uid, am) in rows_by)
-                bot.send_message(ADMIN_ID, texts.ADMIN_CHALLENGE_ENVELOPE_SETTLE.format(winner_lines=winner_lines or "—"))
+                with bot_sender.send_guard(lambda: challenge.is_current(token, ("active",))):
+                    if challenge.is_current(token, ("active",)):
+                        bot.send_message(ADMIN_ID, texts.ADMIN_CHALLENGE_ENVELOPE_SETTLE.format(winner_lines=winner_lines or "—"))
             except Exception as e:
                 logger.error(f"challenge envelope settle DM error: {e}")
         else:
             # اعطای جوایز VIP
             payout_names = {1: [], 2: [], 3: []}
             for rank, r in ranked:
+                if not challenge.is_current(token, ("active",)):
+                    return ""
                 days = _challenge_prize_for_rank(rank, reward_days)
                 if days > 0:
                     try:
@@ -381,54 +392,40 @@ def _challenge_finish_and_settle():
     else:
         announce = texts.CHALLENGE_NO_WINNER
     try:
-        _broadcast_to_all_users(announce)
+        _broadcast_to_all_users(announce, challenge_id=token, statuses=("active",))
     except Exception as e:
         logger.error(f"challenge result broadcast error: {e}")
-    db.set_setting("challenge_status", "finished")
+    challenge.transition(token, "active", "finished")
     return announce
 
 def _challenge_tick():
-    """v3.18 → v4.6: یک پالس از چرخهٔ حیات چالش:
-    اعلان شروع در انتظار → پخش فوری (چالش ساخته‌شده از مینی‌اپ)
-    scheduled → (رسیدن به ۰۰:۰۰ فردا) → active + اعلان «شمارش آغاز شد»
-    active → (رسیدن به پایان) → finished + تسویهٔ خودکار جایزه + اعلام نتایج."""
-    status = get_challenge_status()
+    """Advance a snapshot with compare-and-set; all broadcasts belong to a run."""
+    state = challenge.snapshot()
+    token = challenge.run_id(state)
+    status = state.get("challenge_status", "")
     now_s = _challenge_utcnow().strftime(_CHAL_FMT)
-    # ── v4.6: اعلان شروعِ در انتظار — چالش‌های ساخته‌شده از پنل مینی‌اپ بلافاصله (در اولین پالس) به همه اعلام می‌شوند ──
-    if db.get_setting("challenge_announce_pending", "") == "1":
-        db.set_setting("challenge_announce_pending", "0")  # اول پرچم برداشته شود تا در خطا دوباره پخش نشود
-        if status == "scheduled":
-            custom = (db.get_setting("challenge_announce_text", "") or "").strip()
-            if custom:
-                announce = custom  # متن ویرایش‌شدهٔ ادمین — عیناً همان ارسال می‌شود
-            else:
-                announce = texts.CHALLENGE_ANNOUNCE.format(
-                    **_challenge_prize_dict(db.get_setting_int("challenge_reward_days", 3)),
-                    duration_hours=to_persian_digits(db.get_setting_int("challenge_hours", 24)))
-            try:
-                threading.Thread(target=_broadcast_to_all_users, args=(announce,), daemon=True).start()
-            except Exception as e:
-                logger.error(f"challenge start announce error: {e}")
-            print("🏆 چالش فضول‌گیر برتر: اعلان شروع برای همه ارسال شد", flush=True)
+    if status == "scheduled" and challenge.claim_announcement(token):
+        custom = (state.get("challenge_announce_text", "") or "").strip()
+        announce = custom or texts.CHALLENGE_ANNOUNCE.format(
+            **_challenge_prize_dict(db.get_setting_int("challenge_reward_days", 3)),
+            count_start=_challenge_utc_to_tehran_str(state.get("challenge_start_utc", "")),
+            duration_hours=to_persian_digits(db.get_setting_int("challenge_hours", 24)))
+        threading.Thread(target=_broadcast_to_all_users, args=(announce,),
+                         kwargs={"challenge_id": token, "statuses": ("scheduled",)}, daemon=True).start()
     if status == "scheduled":
-        s = db.get_setting("challenge_start_utc", "") or ""
-        if s and now_s >= s:
-            db.set_setting("challenge_status", "active")
-            reward_days = db.get_setting_int("challenge_reward_days", 3)
-            hours = db.get_setting_int("challenge_hours", 24)
+        start = state.get("challenge_start_utc", "")
+        if start and now_s >= start and challenge.transition(token, "scheduled", "active"):
             announce = texts.CHALLENGE_COUNT_START.format(
-                **_challenge_prize_dict(reward_days),
-                duration_hours=to_persian_digits(hours))
-            try:
-                threading.Thread(target=_broadcast_to_all_users, args=(announce,), daemon=True).start()
-            except Exception as e:
-                logger.error(f"challenge count-start announce error: {e}")
-            print("🏆 چالش فضول‌گیر برتر: شمارش آغاز شد", flush=True)
+                **_challenge_prize_dict(db.get_setting_int("challenge_reward_days", 3)),
+                duration_hours=to_persian_digits(db.get_setting_int("challenge_hours", 24)))
+            threading.Thread(target=_broadcast_to_all_users, args=(announce,),
+                             kwargs={"challenge_id": token, "statuses": ("active",)}, daemon=True).start()
+            logger.info("challenge counting started")
     elif status == "active":
-        e = db.get_setting("challenge_end_utc", "") or ""
-        if e and now_s >= e:
-            announce = _challenge_finish_and_settle()
-            print(f"🏆 چالش فضول‌گیر برتر: پایان یافت ({announce[:40]}...)", flush=True)
+        end = state.get("challenge_end_utc", "")
+        if end and now_s >= end:
+            _challenge_finish_and_settle(token)
+
 
 def challenge_loop():
     """حلقهٔ چالش — هر ۶۰ ثانیه یک پالس.

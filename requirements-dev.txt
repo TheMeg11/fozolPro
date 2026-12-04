@@ -1,0 +1,3 @@
+-r requirements.txt
+# Offline API integration tests (unittest + Starlette TestClient)
+httpx==0.29.0

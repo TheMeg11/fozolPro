@@ -5173,25 +5173,37 @@ def _text_handler_inner(message):
                 set_user_state(chat_id, ('admin_challenge_hours', None))
                 return
             hours_val = int(cleaned)
-            set_user_state(chat_id, ('admin_challenge_prize', hours_val))
+            set_user_state(chat_id, ('admin_challenge_start_time', hours_val))
+            bot.reply_to(message, texts.ADMIN_CHALLENGE_ASK_START_TIME, reply_markup=cancel_markup())
+            return
+
+        elif state[0] == 'admin_challenge_start_time':
+            from services.challenge import normalize_start_time
+            from services.common import AppError
+            try:
+                start_time = normalize_start_time(text)
+            except AppError as exc:
+                bot.reply_to(message, str(exc), reply_markup=cancel_markup())
+                return
+            set_user_state(chat_id, ('admin_challenge_prize', (state[1], start_time)))
             bot.reply_to(message, texts.ADMIN_CHALLENGE_ASK_PRIZE, reply_markup=cancel_markup())
             return
 
         elif state[0] == 'admin_challenge_prize':
             # v3.18: جایزهٔ نفر اول به روز VIP (۱ تا ۳۶۵) → نمایش خلاصه و درخواست تأیید
             clear_user_state(chat_id)
-            hours_val = state[1]
+            hours_val, start_time = state[1]
             cleaned = text.strip()
             for i, d in enumerate(PERSIAN_DIGITS):
                 cleaned = cleaned.replace(d, str(i))
             if not cleaned.isdigit() or not (1 <= int(cleaned) <= 365):
                 bot.reply_to(message, "❌ عدد نامعتبر (۱ تا ۳۶۵ روز). دوباره بفرست:", reply_markup=cancel_markup())
-                set_user_state(chat_id, ('admin_challenge_prize', hours_val))
+                set_user_state(chat_id, ('admin_challenge_prize', (hours_val, start_time)))
                 return
             prize_val = int(cleaned)
-            # پیش‌نمایش پنجرهٔ شمارش: از ۰۰:۰۰ فردا تهران
-            preview = _challenge_start_challenge_preview(hours_val, prize_val)
-            set_user_state(chat_id, ('admin_challenge_confirm', (hours_val, prize_val)))
+            # پیش‌نمایش پنجرهٔ شمارش در ساعت انتخاب‌شدهٔ فردا تهران
+            preview = _challenge_start_challenge_preview(hours_val, prize_val, start_time)
+            set_user_state(chat_id, ('admin_challenge_confirm', (hours_val, prize_val, start_time)))
             conf_markup = types.InlineKeyboardMarkup(row_width=1)
             conf_markup.add(types.InlineKeyboardButton("✅ بله، شروع کن و به همه اطلاع بده", callback_data="admin_challenge_go"))
             conf_markup.add(types.InlineKeyboardButton("❌ انصراف", callback_data="cancel_state"))
@@ -7504,18 +7516,20 @@ def _callback_handler_impl(call):
                 if not st or st[0] != 'admin_challenge_confirm':
                     bot.answer_callback_query(call.id, "⏱️ زمان تأیید منقضی شد — دوباره استارت کن.", show_alert=True)
                     return
-                hours_val, prize_val = st[1]
+                hours_val, prize_val, start_time = st[1]
                 if get_challenge_status() in ("scheduled", "active"):
                     clear_user_state(chat_id)
                     bot.answer_callback_query(call.id, "⚠️ چالش دیگری فعال است.", show_alert=True)
                     return
                 clear_user_state(chat_id)
-                _s, _e, count_start_fa, end_fa = _challenge_start_challenge(hours_val, prize_val)
-                announce = texts.CHALLENGE_ANNOUNCE.format(
-                    **_challenge_prize_dict(prize_val),
-                    duration_hours=to_persian_digits(hours_val))
-                # ارسال اعلام در پس‌زمینه (بدون بلاک شدن هندلر)
-                threading.Thread(target=_broadcast_to_all_users, args=(announce,), daemon=True).start()
+                from services.common import AppError
+                try:
+                    _s, _e, count_start_fa, end_fa = _challenge_start_challenge(hours_val, prize_val, start_time)
+                except AppError as exc:
+                    bot.answer_callback_query(call.id, str(exc), show_alert=True)
+                    return
+                # The same cancellable announcement path is used by both panels.
+                _challenge_tick()
                 bot.answer_callback_query(call.id, "✅ چالش شروع شد")
                 bot.send_message(chat_id,
                     texts.ADMIN_CHALLENGE_STARTED.format(
@@ -7546,7 +7560,8 @@ def _callback_handler_impl(call):
                 if user_id != ADMIN_ID:
                     bot.answer_callback_query(call.id, "⛔")
                     return
-                db.set_setting("challenge_status", "cancelled")
+                from services.challenge import cancel as cancel_challenge
+                cancel_challenge()
                 bot.answer_callback_query(call.id, "✅ لغو شد")
                 bot.send_message(chat_id, texts.ADMIN_CHALLENGE_CANCELLED, reply_markup=_admin_back_panel())
                 return
@@ -7665,6 +7680,7 @@ def _callback_handler_impl(call):
                 reward_days = db.get_setting_int("challenge_reward_days", 3)
                 if status == "scheduled":
                     text = texts.CHALLENGE_PENDING.format(
+                        count_start=_challenge_utc_to_tehran_str(db.get_setting("challenge_start_utc", "")),
                         hours=_challenge_remaining_str(),
                         **_challenge_prize_dict(reward_days))
                 elif status == "active":
