@@ -33,8 +33,8 @@ def get_challenge_status():
 
 def _broadcast_to_all_users(text, markup=None):
     """ارسال پیام به همهٔ کاربران واجد شرایط (سازگار با 403).
-    v5.0: وقفهٔ بین پیام‌ها ۰.۰۵→۰.۴ ثانیه — زیر نرخ پایهٔ بله (۳/ثانیه)؛
-    گیت سراسری bot_sender هم به‌صورت مرکزی نرخ را تضمین می‌کند."""
+    v5.5: وقفهٔ بین پیام‌ها ۰.۴→۰.۰۵ ثانیه — گیت سراسری bot_sender با مدیریت ۴۲۹
+    نرخ را به‌صورت مرکزی و زیر سقف پایهٔ بله (۳/ثانیه) تضمین می‌کند."""
     sent = 0
     for uid in db.get_broadcast_targets():
         try:
@@ -48,7 +48,7 @@ def _broadcast_to_all_users(text, markup=None):
                     pass
         except Exception:
             pass
-        time.sleep(0.4)
+        time.sleep(0.05)
     return sent
 
 def _challenge_utcnow():

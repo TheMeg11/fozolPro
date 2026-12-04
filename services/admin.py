@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import bot_sender
@@ -235,7 +236,8 @@ def broadcast_meta() -> dict:
         "WHERE COALESCE(u.is_banned,0)=0 AND COALESCE(u.blocked_by_admin,0)=0 AND "
         "(u.vip_until>? OR v.expire_date>=?)", (ts, legacy_bridge.today_tehran().isoformat()))
     jobs = db.rows("SELECT * FROM broadcast_jobs ORDER BY created_at DESC LIMIT 5")
-    return {"counts": {"all": allc, "vip": vipc, "free": allc - vipc}, "jobs": [_job_view(j) for j in jobs]}
+    return {"counts": {"all": allc, "vip": vipc, "free": allc - vipc}, "jobs": [_job_view(j) for j in jobs],
+            "speed": broadcast_speed()}
 
 
 def _job_view(j: dict) -> dict:
@@ -259,18 +261,124 @@ def start_broadcast(text: str, target: str, sender=None) -> dict:
 
 
 def _run_broadcast(job_id: str, ids: list[int], send) -> None:
+    """اجرای پخش همگانی — v5.5: موازی (ThreadPoolExecutor).
+
+    قبلاً حلقه توالی با sleep(۰.۳۵) هر پیام، در ترکیب با گیت BULK ۱/ثانیه، سرعت
+    واقعی را به ~۰.۷۴ پیام/ثانیه می‌رساند (برای ۱۵۰۰۰ کاربر ~۵.۵ ساعت!). حالا:
+    - ارسال در ۴ نخ موازی انجام می‌شود تا گیت (که نرخ واقعی را تعیین می‌کند و
+      مدیریت ۴۲۹، توقف سراسری و سردکردن تطبیقی هم بر عهده دارد) همیشه به حداکثر
+      مجاز برسد — نخ‌های بیشتر فقط burst می‌سازند.
+    - هیچ مکث تک‌پیامي‌ای نیست — گیت مرکزی (با مدیریت ۴۲۹) کاملاً نرخ را تعیین می‌کند.
+    """
+    from concurrent.futures import as_completed
+
     sent = failed = 0
-    for i, uid in enumerate(ids, 1):
+    lock = threading.Lock()
+    done_cnt = 0
+    total = len(ids)
+
+    def _send_one(uid: int) -> bool:
         try:
             send(uid)
-            sent += 1
+            return True
         except Exception:
-            failed += 1
-        if i % 25 == 0 or i == len(ids):
-            db.execute("UPDATE broadcast_jobs SET sent=?, failed=? WHERE id=?", (sent, failed, job_id))
-        time.sleep(settings.BROADCAST_DELAY_SEC)
+            return False
+
+    try:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"bc-{job_id}") as pool:
+            futures = [pool.submit(_send_one, uid) for uid in ids]
+            for f in as_completed(futures):
+                ok = f.result()
+                with lock:
+                    if ok:
+                        sent += 1
+                    else:
+                        failed += 1
+                    done_cnt += 1
+                    # بازپرداخت پیشرفت هر ۲۵ پیام — همان ثبات نسبی قبلی
+                    if done_cnt % 25 == 0 or done_cnt == total:
+                        db.execute("UPDATE broadcast_jobs SET sent=?, failed=? WHERE id=?", (sent, failed, job_id))
+            # نکته: کنترل نرخ کاملاً در گیت مرکزی bot_sender انجام می‌شود — هیچ مکث
+            # تک‌پیامي‌ای دیگر در این حلقه نیست (قبلاً ۰.۳۵ ثانیه بر هر پیام، علاوه بر
+            # گیت، سرعت را دو برابر کند می‌کرد).
+    except Exception:
+        log.exception("broadcast %s crashed", job_id)
     db.execute("UPDATE broadcast_jobs SET status='done', sent=?, failed=?, finished_at=? WHERE id=?", (sent, failed, iso(), job_id))
     log.info("broadcast %s done: sent=%s failed=%s", job_id, sent, failed)
+
+
+# ---------------- v5.5: سرعت ارسال قابل تنظیم از پنل ادمین ----------------
+# مقادیر در جدول settings ذخیره می‌شوند و در استارت‌آپ بازسازی می‌شوند؛ تغییر از
+# پنل لحظتی (ใต้ قفل گیت) اعمال می‌شود. گیت کل و مدیریت ۴۲۹ همچنان فعال است —
+# بنابراین افزایش سرعت تا سقف مطلق (گیت ۲.۹ / پخش ۲.۸) بدون خطر غرق‌شدن در ۴۲۹ است.
+_SPEED_KEY_GATE = "broadcast_gate_rate"
+_SPEED_KEY_BULK = "broadcast_bulk_rate"
+
+
+def broadcast_speed() -> dict:
+    """وضعیت نرخ‌های ارسال فعلی + مقادیر ذخیره‌شده."""
+    import bot_sender
+
+    g = _spd_float(db.kv_get(_SPEED_KEY_GATE), bot_sender.RATE_PER_SEC)
+    b = _spd_float(db.kv_get(_SPEED_KEY_BULK), bot_sender.BULK_RATE_PER_SEC)
+    return {
+        "gate_rate_per_sec": round(g, 2),
+        "bulk_rate_per_sec": round(b, 2),
+        "max_gate_rate": bot_sender.MAX_GATE_RATE,
+        "max_bulk_rate": bot_sender.MAX_BULK_RATE,
+        "applied": bot_sender.sender_speed(),
+    }
+
+
+def _spd_float(value, default: float) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v
+
+
+def set_broadcast_speed(gate_rate: float, bulk_rate: float) -> dict:
+    """تنظیم سرعت از پنل ادمین — بشكل لحظتی و محفوظ در دیتابیس.
+
+    مقادیر خارج از بازه مجاز (گیت ۰.۵–۲.۹، پخش ۰.۲–۲.۸) با خطای VALIDATION_ERROR
+    رد می‌شوند؛ همچنین از سقف نرخ پایهٔ رسمی بله (۳ پیام/ثانیه) هرگز عبور نمی‌کنیم.
+    """
+    import bot_sender
+
+    try:
+        gate_rate = float(gate_rate)
+        bulk_rate = float(bulk_rate)
+    except (TypeError, ValueError):
+        raise AppError("VALIDATION_ERROR", "مقادیر سرعت باید اعدامی معتبر باشند.", 422)
+    if not (0.5 <= gate_rate <= bot_sender.MAX_GATE_RATE):
+        raise AppError("VALIDATION_ERROR",
+                       f"نرخ کل باید بین ۰.۵ و {bot_sender.MAX_GATE_RATE} پیام/ثانیه باشد (زیر نرخ پایهٔ بله).", 422)
+    if not (0.2 <= bulk_rate <= bot_sender.MAX_BULK_RATE):
+        raise AppError("VALIDATION_ERROR",
+                       f"نرخ پخش باید بین ۰.۲ و {bot_sender.MAX_BULK_RATE} پیام/ثانیه باشد.", 422)
+    db.kv_set(_SPEED_KEY_GATE, f"{gate_rate:.2f}")
+    db.kv_set(_SPEED_KEY_BULK, f"{bulk_rate:.2f}")
+    bot_sender.set_gate_rate(gate_rate)
+    bot_sender.set_bulk_rate(bulk_rate)
+    log.info("broadcast speed set: gate=%.2f bulk=%.2f", gate_rate, bulk_rate)
+    return broadcast_speed()
+
+
+def apply_saved_broadcast_speed() -> None:
+    """در استارت‌آپ، مقادیر ذخیره‌شده در دیتابیس را روی گیت اعمال می‌کند."""
+    import bot_sender
+
+    try:
+        g = db.kv_get(_SPEED_KEY_GATE)
+        b = db.kv_get(_SPEED_KEY_BULK)
+        if g:
+            bot_sender.set_gate_rate(float(g))
+        if b:
+            bot_sender.set_bulk_rate(float(b))
+        log.info("broadcast speed restored: %s", bot_sender.sender_speed())
+    except Exception:
+        log.exception("could not restore saved broadcast speed")
 
 
 def broadcast_status(job_id: str) -> dict:

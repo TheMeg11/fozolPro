@@ -134,11 +134,12 @@ def log_effective_config() -> None:
 
     log = logging.getLogger("run")
     mode = "webhook" if (settings.WEBHOOK_URL and settings.WEBHOOK_SECRET) else "polling"
+    sp = bot_sender.sender_speed()
     log.info(
         "config: mode=%s port=%s webapp=%s | send-gate=%.1f/s burst=%d bulk=%.1f/s edit=%.1f/s "
         "per_chat=%.1fs inline_budget=%.0fs | webhook_workers=%d",
         mode, settings.PORT, settings.WEBAPP_URL or "-",
-        bot_sender.RATE_PER_SEC, bot_sender.BURST, bot_sender.BULK_RATE_PER_SEC,
+        sp["gate_rate_per_sec"], bot_sender.BURST, sp["bulk_rate_per_sec"],
         bot_sender.EDIT_RATE_PER_SEC, bot_sender.PER_CHAT_SEC, bot_sender.INLINE_BUDGET,
         settings.WEBHOOK_WORKERS,
     )
@@ -151,6 +152,8 @@ def main() -> None:
 
     db.migrate()
     admin.recover_jobs()
+    # v5.5: بازسازی سرعت ارسال ذخیره‌شده در پنل ادمین (گیت کل + لِین پخش)
+    admin.apply_saved_broadcast_speed()
     log_effective_config()
 
     import memguard
