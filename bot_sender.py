@@ -163,6 +163,27 @@ def priority(level: str):
         _tls.priority = old
 
 
+class SendCancelled(Exception):
+    """A scoped background send is no longer relevant."""
+
+
+@contextlib.contextmanager
+def send_guard(check):
+    """Recheck a cancellable broadcast after rate-limit waits and before retries."""
+    old = getattr(_tls, "send_guard", None)
+    _tls.send_guard = check
+    try:
+        yield
+    finally:
+        _tls.send_guard = old
+
+
+def _check_send_guard():
+    check = getattr(_tls, "send_guard", None)
+    if check is not None and not check():
+        raise SendCancelled()
+
+
 def _is_rate_limit(exc: BaseException) -> bool:
     if isinstance(exc, RateLimited):
         return True
@@ -543,6 +564,7 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
     chat_key = _chat_of(params) if is_send else None
     attempt = 0
     while True:
+        _check_send_guard()
         t0 = time.monotonic()
         try:
             if is_send:
@@ -555,6 +577,7 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
             raise RateLimited(exc.retry_after, f"budget exhausted on {m}") from None
         _stats.note_wait(time.monotonic() - t0)
         try:
+            _check_send_guard()
             result = do_call()
             _stats.note_ok(is_send)
             return result

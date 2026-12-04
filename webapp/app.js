@@ -762,9 +762,12 @@
       ['POST', /^\/admin\/challenge$/, function (b) {
         requireAdmin();
         if ((b.action || '') === 'start') {
-          db.challenge = { status: 'scheduled', hours: b.hours || 24, reward_days: b.reward_days || 3,
+          var st = (b.start_time || '00:00').split(':');
+          var tehranTomorrow = new Date(Date.now() + 210 * 60000 + DAY);
+          var starts = Date.UTC(tehranTomorrow.getUTCFullYear(), tehranTomorrow.getUTCMonth(), tehranTomorrow.getUTCDate(), Number(st[0]), Number(st[1])) - 210 * 60000;
+          db.challenge = { status: 'scheduled', hours: b.hours || 24, reward_days: b.reward_days || 3, start_time: b.start_time || '00:00',
             reward_type: b.reward_type || 'vip', reward_amount: b.reward_amount || 0,
-            remaining_sec: 3600, start_at: iso(Date.now() + DAY), end_at: iso(Date.now() + DAY + (b.hours || 24) * 3600000), top: [] };
+            remaining_sec: Math.max(0, Math.floor((starts - Date.now()) / 1000)), start_at: iso(starts), end_at: iso(starts + (b.hours || 24) * 3600000), top: [] };
         } else if ((b.action || '') === 'cancel') {
           db.challenge = { status: 'cancelled', hours: 24, reward_days: 3, reward_type: 'vip', reward_amount: 0, top: [] };
         }
@@ -3294,6 +3297,11 @@
     admin: true, tab: 'admin',
     render: function (ctx) {
       ctx.header({ title: 'چالش فضول‌گیر برتر', subtitle: 'شمارش فضول‌های جدید در بازهٔ چالش', actions: [iconBtn('refresh', function () { ctx.reload(); }, 'به‌روزرسانی')] });
+      function tehranDate(value) {
+        var date = new Date(value);
+        var fmt = mkFmt({ timeZone: 'Asia/Tehran', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+        return fmt ? fmt.format(date) : faDigits(new Date(date.getTime() + 210 * 60000).toISOString().slice(0, 16).replace('T', ' '));
+      }
       useData(ctx, 'admin:challenge', function () { return api('/admin/challenge'); }, function (c) {
         var w = h('div', null);
         var stFa = CHALLENGE_FA[c.status] || c.status;
@@ -3313,19 +3321,21 @@
           h('div', { class: 'li-icon ' + tone, style: 'width:52px;height:52px;border-radius:16px;margin:0 auto 10px;display:flex;align-items:center;justify-content:center' }, icon('target')),
           h('div', { class: 'bold', style: 'font-size:16px' }, 'وضعیت: ' + stFa),
           h('div', { class: 'small muted mt-4' }, c.status === 'active' || c.status === 'scheduled' ? rewardLine
-            : 'چالش جدید با «شروع چالش» ساخته می‌شود؛ شمارش از ۰۰:۰۰ فردا آغاز و به‌صورت خودکار تسویه می‌شود.')));
+            : 'چالش جدید با «شروع چالش» ساخته می‌شود؛ شمارش از ساعت انتخاب‌شدهٔ فردا (تهران) آغاز و به‌صورت خودکار تسویه می‌شود.')));
         if (c.status === 'scheduled' || c.status === 'active') {
           var cd = h('div', { class: 'countdown', style: 'font-size:22px' }, '--:--:--');
           w.appendChild(h('div', { class: 'card center mt-12' },
             h('div', { class: 'muted small' }, c.status === 'scheduled' ? 'تا شروع شمارش' : 'تا پایان چالش'), cd,
-            c.start_at ? h('div', { class: 'small muted mt-8' }, 'پایان: ' + jdate(c.end_at, true)) : null));
+            c.start_at ? h('div', { class: 'small muted mt-8' }, 'شروع: ' + tehranDate(c.start_at) + ' • پایان: ' + tehranDate(c.end_at) + ' (تهران)') : null));
           var tick = function () {
-            var s = c.remaining_sec != null ? c.remaining_sec + Math.max(0, Math.floor((Date.now() - fetchedAt) / 1000)) : 0;
-            if (s <= 0) { Cache.del('admin:challenge'); ctx.reload(); return; }
+            var s = c.remaining_sec != null ? Math.max(0, c.remaining_sec - Math.max(0, Math.floor((Date.now() - fetchedAt) / 1000))) : 0;
+            if (s <= 0 && !refreshTimer) {
+              refreshTimer = setTimeout(function () { Cache.del('admin:challenge'); ctx.reload(); }, 5000);
+            }
             cd.textContent = faDigits([Math.floor(s / 3600), Math.floor(s % 3600 / 60), s % 60].map(function (x) { return (x < 10 ? '0' : '') + x; }).join(':'));
           };
-          var fetchedAt = Date.now(); tick();
-          var iv = setInterval(tick, 1000); ctx.onCleanup(function () { clearInterval(iv); });
+          var fetchedAt = Date.now(), refreshTimer = null; tick();
+          var iv = setInterval(tick, 1000); ctx.onCleanup(function () { clearInterval(iv); clearTimeout(refreshTimer); });
           w.appendChild(h('div', { class: 'btn-row mt-12' }, h('button', { class: 'btn btn-danger btn-block', onclick: function () { cancelCh(); } }, icon('x'), 'لغو فوری چالش')));
         } else {
           w.appendChild(h('div', { class: 'btn-row mt-12' }, h('button', { class: 'btn btn-primary btn-block', onclick: function () { startSheet(); } }, icon('plus'), 'شروع چالش')));
@@ -3342,6 +3352,7 @@
         ctx.body.replaceChildren(w);
         function startSheet() {
           var hours = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 1, max: 168, value: '24' });
+          var startTime = h('input', { class: 'input', type: 'time', value: c.start_time || '00:00', step: 60, dir: 'ltr', required: true });
           var days = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 1, max: 365, value: '3' });
           var amount = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 0, step: 1000, placeholder: 'مثلاً ۵۰۰۰۰۰ — خالی = فقط نوع پاکت' });
           var hChips = h('div', { class: 'chips' }, [24, 48, 72, 168].map(function (n) { return h('button', { class: 'chip', onclick: function () { hours.value = n; refreshAnnounce(); } }, fa(n) + ' ساعت'); }));
@@ -3376,10 +3387,11 @@
               var dd = parseInt(days.value, 10) || 3;
               block = ' 🥇 ' + fa(dd) + ' روز VIP\n 🥈 ' + fa(Math.max(1, Math.floor(dd * 0.6))) + ' روز VIP\n 🥉 ' + fa(Math.max(1, Math.floor(dd * 0.3))) + ' روز VIP';
             }
-            return '🏆 *چالش «فضول‌گیر برتر» اعلام شد!*\n\n🎁 *پاداش ها:*\n' + block + '\n\n⏰ مدت چالش: *' + fa(hh) + ' ساعت* شمارش رسمی\n🕛 شروع شمارش: فردا ساعت ۰۰:۰۰ به وقت تهران\n\n⚙️ *قانون ساده:* هر فضول جدید (کسی که اولین‌بار وارد ربات می‌شه) که روی لینک تلهٔ تو کلیک کنه، یک امتیاز برای تو ثبت می‌شه. هرکی در پایان بیشترین فضول جدید رو گرفته باشه، برنده‌ست!\n\n💡 از همین حالا تله‌ات رو آماده کن و لینکت رو همه‌جا پخش کن!\n⬇️ جزئیات و جدول رقبا رو از دکمهٔ «🏆 فضول‌گیر برتر» در منو دنبال کن.';
+            return '🏆 *چالش «فضول‌گیر برتر» اعلام شد!*\n\n🎁 *پاداش ها:*\n' + block + '\n\n⏰ مدت چالش: *' + fa(hh) + ' ساعت* شمارش رسمی\n🕛 شروع شمارش: فردا ساعت ' + faDigits(startTime.value || '00:00') + ' به وقت تهران\n\n⚙️ *قانون ساده:* هر فضول جدید (کسی که اولین‌بار وارد ربات می‌شه) که روی لینک تلهٔ تو کلیک کنه، یک امتیاز برای تو ثبت می‌شه. هرکی در پایان بیشترین فضول جدید رو گرفته باشه، برنده‌ست!\n\n💡 از همین حالا تله‌ات رو آماده کن و لینکت رو همه‌جا پخش کن!\n⬇️ جزئیات و جدول رقبا رو از دکمهٔ «🏆 فضول‌گیر برتر» در منو دنبال کن.';
           }
           function refreshAnnounce() { if (!announceDirty) announce.value = defaultAnnounce(); }
           hours.addEventListener('input', refreshAnnounce);
+          startTime.addEventListener('input', refreshAnnounce);
           days.addEventListener('input', refreshAnnounce);
           amount.addEventListener('input', refreshAnnounce);
           refreshAnnounce();
@@ -3387,16 +3399,20 @@
             title: 'شروع چالش فضول‌گیر برتر',
             body: h('div', { class: 'stack' },
               h('div', { class: 'field' }, h('label', null, '۱) مدت شمارش (ساعت)'), hChips, hours),
+              h('div', { class: 'field' }, h('label', null, 'ساعت شروع فردا (به وقت تهران)'), startTime,
+                h('div', { class: 'hint' }, 'از ۰۰:۰۰ تا ۲۳:۵۹؛ مدت چالش از همین ساعت محاسبه می‌شود')),
               h('div', { class: 'field' }, h('label', null, '۲) نوع جایزه'), h('div', { class: 'seg' }, segVip, segEnv), fVip, fEnv),
               h('div', { class: 'field' },
                 h('label', null, '۳) متن اعلان شروع (برای همهٔ کاربران — قابل ویرایش)'),
                 h('div', { style: 'margin:0 0 8px' }, h('button', { class: 'chip', onclick: function () { announceDirty = false; refreshAnnounce(); toast('متن پیش‌فرض بازگردانی شد', 'success'); } }, '↺ بازگردانی پیش‌فرض')),
                 announce,
                 h('div', { class: 'hint' }, h('span', null, 'همین متن عیناً و بلافاصله برای همهٔ کاربران ارسال می‌شود'))),
-              h('div', { class: 'small muted' }, 'اعلان شروع بلافاصله برای همه ارسال می‌شود؛ شمارش از ۰۰:۰۰ فردا آغاز و در پایان، خودکار تسویه می‌شود.')),
+              h('div', { class: 'small muted' }, 'اعلان شروع بلافاصله برای همه ارسال می‌شود؛ شمارش از ساعت انتخاب‌شدهٔ فردا به وقت تهران آغاز و در پایان، خودکار تسویه می‌شود.')),
             actions: [{ text: 'شروع چالش', icon: 'target', onClick: function (close, btn) {
+              if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(startTime.value)) { toast('ساعت شروع معتبر انتخاب کنید', 'error'); return; }
               withLoading(btn, api('/admin/challenge', { method: 'POST', body: {
                 action: 'start',
+                start_time: startTime.value,
                 hours: parseInt(hours.value, 10),
                 reward_days: parseInt(days.value, 10),
                 reward_type: typeVal,

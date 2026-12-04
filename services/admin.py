@@ -13,7 +13,7 @@ from datetime import timedelta
 
 import bot_sender
 import settings
-from services import avatars, bale_api, bot_settings, db, legacy_bridge, snoop, support, users, vip
+from services import avatars, bale_api, bot_settings, challenge, db, legacy_bridge, snoop, support, users, vip
 from services.common import AppError, TEHRAN, display_name, iso, jalali, now, tehran_day_start
 
 log = logging.getLogger("admin")
@@ -504,13 +504,15 @@ def challenge_view() -> dict:
            # v4.6: نوع جایزه (vip | envelope) + مبلغ پاکت + متن اعلان شروع ذخیره‌شده
            "reward_type": (_chal_get("challenge_reward_type", "") or "vip").strip(),
            "reward_amount": _chal_get_int("challenge_reward_amount", 0),
-           "announce_text": _chal_get("challenge_announce_text", "")}
+           "announce_text": _chal_get("challenge_announce_text", ""),
+           "start_time": _chal_get("challenge_start_time", "00:00")}
     if win:
         out["start_utc"], out["end_utc"] = win
         try:
             st = _dt.strptime(win[0], _CHAL_FMT).replace(tzinfo=_tz.utc)
             en = _dt.strptime(win[1], _CHAL_FMT).replace(tzinfo=_tz.utc)
             out["start_at"], out["end_at"] = st.isoformat(), en.isoformat()
+            out["start_time"] = st.astimezone(TEHRAN).strftime("%H:%M")
             if status == "scheduled":
                 out["remaining_sec"] = max(0, int((st - now()).total_seconds()))
             elif status == "active":
@@ -537,12 +539,11 @@ def _challenge_standings(start_utc: str, end_utc: str, limit: int = 10) -> list[
 
 
 def challenge_start(hours: int, reward_days: int, reward_type: str = "vip",
-                    reward_amount: int = 0, announce_text: str = "") -> dict:
-    """ساخت وضعیت «scheduled» با کلیدهای ربات — شمارش از ۰۰:۰۰ فردا به وقت تهران.
+                    reward_amount: int = 0, announce_text: str = "", start_time: str = "00:00") -> dict:
+    """ساخت وضعیت «scheduled» با کلیدهای ربات — شمارش از ساعت انتخاب‌شدهٔ فردا به وقت تهران.
     v4.6: جایزه یا «vip» (روز) است یا «envelope» (پاکت — توزیع دستی ادمین پس از پایان)؛
     متن اعلان شروع هم قابل ویرایش است (خالی = متن پیش‌فرض ربات). اعلان بلافاصله توسط
     حلقهٔ چالش ربات (حداکثر ۶۰ ثانیه بعد) برای همهٔ کاربران پخش می‌شود."""
-    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     if not (1 <= int(hours) <= 168):
         raise AppError("VALIDATION_ERROR", "مدت چالش باید بین ۱ تا ۱۶۸ ساعت باشد.", 422)
     rtype = "envelope" if str(reward_type or "").strip().lower() == "envelope" else "vip"
@@ -560,29 +561,23 @@ def challenge_start(hours: int, reward_days: int, reward_type: str = "vip",
     status = _chal_get("challenge_status")
     if status in ("scheduled", "active"):
         raise AppError("BUSY", "یک چالش در جریان است؛ اول آن را لغو کنید.", 409)
-    tehran_now = now().astimezone(TEHRAN)
-    start_teh = tehran_now.replace(hour=0, minute=0, second=0, microsecond=0) + _td(days=1)
-    end_teh = start_teh + _td(hours=int(hours))
-    start_utc = start_teh.astimezone(_tz.utc).replace(tzinfo=None)
-    end_utc = end_teh.astimezone(_tz.utc).replace(tzinfo=None)
-    bot_settings.set_value("challenge_start_utc", start_utc.strftime(_CHAL_FMT))
-    bot_settings.set_value("challenge_end_utc", end_utc.strftime(_CHAL_FMT))
-    bot_settings.set_value("challenge_hours", int(hours))
-    bot_settings.set_value("challenge_reward_days", int(reward_days) if rtype == "vip" else 0)
-    bot_settings.set_value("challenge_reward_type", rtype)
-    bot_settings.set_value("challenge_reward_amount", amount)
-    bot_settings.set_value("challenge_announce_text", announce)
-    bot_settings.set_value("challenge_date", start_teh.date().isoformat())
-    bot_settings.set_value("challenge_status", "scheduled")
-    bot_settings.set_value("challenge_announce_pending", "1")  # ربات در اولین پالس اعلان شروع را پخش می‌کند
-    log.info("challenge scheduled from miniapp admin: %s .. %s (%sh, reward %s)", start_utc, end_utc, hours,
+    start_time = challenge.normalize_start_time(start_time)
+    start_s, end_s, start_teh, _ = challenge.window(now(), hours, start_time)
+    challenge.schedule({
+        "challenge_start_utc": start_s, "challenge_end_utc": end_s,
+        "challenge_start_time": start_time, "challenge_hours": int(hours),
+        "challenge_reward_days": int(reward_days) if rtype == "vip" else 0,
+        "challenge_reward_type": rtype, "challenge_reward_amount": amount,
+        "challenge_announce_text": announce, "challenge_date": start_teh.date().isoformat(),
+        "challenge_announce_pending": "1",
+    })
+    log.info("challenge scheduled from miniapp admin: %s .. %s (%sh, reward %s)", start_s, end_s, hours,
              ("%sd" % reward_days) if rtype == "vip" else ("envelope %s" % amount))
     return challenge_view()
 
 
 def challenge_cancel() -> dict:
-    bot_settings.set_value("challenge_status", "cancelled")
-    bot_settings.set_value("challenge_announce_pending", "0")  # اعلان چالشِ لغوشده پخش نشود
+    challenge.cancel()
     log.info("challenge cancelled from miniapp admin")
     return challenge_view()
 
