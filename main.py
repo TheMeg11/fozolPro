@@ -3055,19 +3055,20 @@ def main_menu(user_id=None):
     if is_vip_user:
         # ── چیدمان VIP (طرح ۲ کاربر) ──
         # سطر ۱: دکمهٔ شیشه‌ای — تنها (کالبک: نمایش روز و ساعت باقی‌مانده)
-        m.add(types.InlineKeyboardButton("⚜️VIP⚜️", callback_data="vip_time_left"))
+        # v5.5.1: این دکمه فقط در چیدمان VIP رندر می‌شود → برای کاربر VIP رنگی است
+        m.add(types.InlineKeyboardButton("⚜️VIP⚜️", callback_data="vip_time_left", style="primary"))
         # سطر ۲: قهرمان تمام‌عرض — ابزار اصلی شکار
-        # v5.5: دکمه‌های کلیدی رنگی شدند (primary=آبی، success=سبز، danger=قرمز)
+        # v5.5.1: فقط «تلهٔ من» و «کارت طلایی» رنگی ماندند؛ بقیهٔ دکمه‌های منو بی‌رنگ‌اند
         m.add(types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show", style="primary"))
         # سطر ۳: شکار و رتبه
         m.add(
-            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1", style="primary"),
-            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard", style="success"),
+            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1"),
+            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard"),
         )
         # سطر ۴: پیشرفت و پاداش — همهٔ جوایز زیر یک دکمه (v3.17)
         m.add(
-            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1", style="success"),
-            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu", style="success"),
+            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1"),
+            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu"),
         )
         # سطر ۵: کارت طلایی و اطلاعات
         m.add(
@@ -3077,31 +3078,31 @@ def main_menu(user_id=None):
         # سطر ۶: اطلاع‌رسانی
         m.add(
             types.InlineKeyboardButton("📖 راهنما", callback_data="help"),
-            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support", style="danger"),
+            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support"),
         )
     else:
         # ── چیدمان عادی (گزینهٔ ۲ کاربر — فروش‌محور) ──
         # سطر ۱: CTA تمام‌عرض (اقدام اصلی → رنگ primary بله)
         m.add(types.InlineKeyboardButton("💎 فعال‌سازی کارت طلایی", callback_data="buy_vip_menu", style="primary"))
-        # سطر ۲: شکار — v5.5: دکمه‌های کلیدی رنگی شدند
+        # سطر ۲: شکار — v5.5.1: فقط «تلهٔ من» رنگی است
         m.add(
             types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show", style="primary"),
-            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1", style="primary"),
+            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1"),
         )
         # سطر ۳: پیشرفت
         m.add(
-            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1", style="success"),
-            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard", style="success"),
+            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1"),
+            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard"),
         )
         # سطر ۴: پاداش و اطلاعات — همهٔ جوایز زیر یک دکمه (v3.17)
         m.add(
-            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu", style="success"),
+            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu"),
             types.InlineKeyboardButton("ℹ️ اطلاعات من", callback_data="my_info"),
         )
         # سطر ۵: کمک
         m.add(
             types.InlineKeyboardButton("📖 راهنما", callback_data="help"),
-            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support", style="danger"),
+            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support"),
         )
     # دکمهٔ چالش فضول‌گیر برتر — فقط وقتی ادمین فعال کرده باشد (زمان‌بندی‌شده یا در جریان) (v3.18)
     try:
