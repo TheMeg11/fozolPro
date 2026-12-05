@@ -201,23 +201,25 @@ def _challenge_motivation_text(user_id):
         logger.error("challenge motivation error: %s", e)
         return ""
 
-def _challenge_start_challenge_preview(hours, prize_days, start_time="00:00"):
-    """Preview tomorrow's counting window at the chosen Tehran time."""
-    start_s, end_s, start_teh, end_teh = challenge.window(_challenge_now_tehran(), hours, start_time)
+def _challenge_start_challenge_preview(hours, prize_days, start_time="00:00", start_day=None):
+    """Preview the counting window at the chosen Tehran day/time (start_day=None → tomorrow)."""
+    start_s, end_s, start_teh, end_teh = challenge.window(_challenge_now_tehran(), hours, start_time,
+                                                          start_day=start_day)
     return (start_s, end_s,
             to_persian_digits(start_teh.strftime("%Y-%m-%d ساعت %H:%M")),
             to_persian_digits(end_teh.strftime("%Y-%m-%d ساعت %H:%M")))
 
 
-def _challenge_start_challenge(hours, prize_days, start_time="00:00"):
+def _challenge_start_challenge(hours, prize_days, start_time="00:00", start_day=None):
     """Create an inline-panel challenge atomically, using the shared lifecycle."""
     start_time = challenge.normalize_start_time(start_time)
-    preview = _challenge_start_challenge_preview(hours, prize_days, start_time)
+    preview = _challenge_start_challenge_preview(hours, prize_days, start_time, start_day=start_day)
     start_s, end_s = preview[:2]
     start_teh = datetime.datetime.strptime(start_s, _CHAL_FMT).replace(tzinfo=datetime.timezone.utc).astimezone(TEHRAN_TZ)
     challenge.schedule({
         "challenge_start_utc": start_s, "challenge_end_utc": end_s,
         "challenge_start_time": start_time, "challenge_hours": int(hours),
+        "challenge_start_day": start_day or start_teh.date().isoformat(),
         "challenge_reward_days": int(prize_days), "challenge_reward_type": "vip",
         "challenge_reward_amount": 0, "challenge_announce_text": "",
         "challenge_announce_pending": "1", "challenge_date": start_teh.date().isoformat(),

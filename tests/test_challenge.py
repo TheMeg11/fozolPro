@@ -334,21 +334,42 @@ class ChallengeTests(unittest.TestCase):
         namespace['set_user_state'].assert_called_once_with(999, ('admin_challenge_start_time', 24))
 
     def test_inline_time_step_accepts_persian_time_and_rejects_invalid(self):
+        # v5.4: بعد از ساعت، مرحلهٔ «روز شروع» می‌آید (دیگر مستقیم به جایزه نمی‌رود)
         namespace = self.inline_namespace('admin_challenge_start_time', 24, "۲۱:۳۰")
         handler = inline_branch('admin_challenge_start_time', namespace)
         handler()
-        namespace['set_user_state'].assert_called_once_with(999, ('admin_challenge_prize', (24, '21:30')))
+        namespace['set_user_state'].assert_called_once_with(999, ('admin_challenge_start_day', (24, '21:30')))
         namespace['set_user_state'].reset_mock()
         namespace['text'] = "24:00"
         handler()
         namespace['set_user_state'].assert_not_called()
 
-    def test_inline_confirmation_retains_time(self):
-        namespace = self.inline_namespace('admin_challenge_prize', (24, '21:30'), "7")
+    def test_inline_day_step_accepts_relative_and_rejects_invalid(self):
+        # v5.4: روز شروع — «۱» (= فردا) پذیرفته و به state جایزه منتقل می‌شود
+        namespace = self.inline_namespace('admin_challenge_start_day', (24, '21:30'), "۱")
+        with patch('services.challenge.normalize_start_day', return_value='2026-12-05') as mocked:
+            inline_branch('admin_challenge_start_day', namespace)()
+        mocked.assert_called_once_with("۱")
+        namespace['set_user_state'].assert_called_once_with(
+            999, ('admin_challenge_prize', (24, '21:30', '2026-12-05')))
+        # ورودی نامعتبر → پیام خطا و ماندن در همان مرحله
+        namespace['set_user_state'].reset_mock()
+        namespace['text'] = "روز اشتباه"
+        with patch('services.challenge.normalize_start_day',
+                   side_effect=AppError('VALIDATION_ERROR', 'bad day', 422)):
+            inline_branch('admin_challenge_start_day', namespace)()
+        namespace['set_user_state'].assert_called_once_with(
+            999, ('admin_challenge_start_day', (24, '21:30')))
+
+    def test_inline_confirmation_retains_time_and_day(self):
+        # v5.4: تأیید نهایی هم ساعت و هم روز شروع را نگه می‌دارد
+        namespace = self.inline_namespace('admin_challenge_prize', (24, '21:30', '2026-12-05'), "7")
         with patch.object(bot, "_challenge_now_tehran", return_value=NOW):
             inline_branch('admin_challenge_prize', namespace)()
-        namespace['set_user_state'].assert_called_once_with(999, ('admin_challenge_confirm', (24, 7, '21:30')))
+        namespace['set_user_state'].assert_called_once_with(
+            999, ('admin_challenge_confirm', (24, 7, '21:30', '2026-12-05')))
         self.assertIn('21:30', self.bot.reply_to.call_args.args[1])
+        self.assertIn('2026-12-05', self.bot.reply_to.call_args.args[1])
 
     def inline_namespace(self, state_name, value, text):
         return dict(state=(state_name, value), text=text, message=Mock(), chat_id=999,

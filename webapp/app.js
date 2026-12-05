@@ -766,6 +766,7 @@
           var tehranTomorrow = new Date(Date.now() + 210 * 60000 + DAY);
           var starts = Date.UTC(tehranTomorrow.getUTCFullYear(), tehranTomorrow.getUTCMonth(), tehranTomorrow.getUTCDate(), Number(st[0]), Number(st[1])) - 210 * 60000;
           db.challenge = { status: 'scheduled', hours: b.hours || 24, reward_days: b.reward_days || 3, start_time: b.start_time || '00:00',
+            start_day: b.start_day || '',
             reward_type: b.reward_type || 'vip', reward_amount: b.reward_amount || 0,
             remaining_sec: Math.max(0, Math.floor((starts - Date.now()) / 1000)), start_at: iso(starts), end_at: iso(starts + (b.hours || 24) * 3600000), top: [] };
         } else if ((b.action || '') === 'cancel') {
@@ -3353,6 +3354,12 @@
         function startSheet() {
           var hours = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 1, max: 168, value: '24' });
           var startTime = h('input', { class: 'input', type: 'time', value: c.start_time || '00:00', step: 60, dir: 'ltr', required: true });
+          /* v5.4: روز شروع چالش — به‌صورت پیش‌فرض فردا؛ قابل تغییر به هر روز دلخواه */
+          function tomorrowISO() {
+            var d = new Date(); d.setDate(d.getDate() + 1);
+            return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+          }
+          var startDay = h('input', { class: 'input', type: 'date', value: (c.start_day && c.start_day >= tomorrowISO() ? c.start_day : tomorrowISO()), min: new Date().toISOString().slice(0, 10), required: true });
           var days = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 1, max: 365, value: '3' });
           var amount = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 0, step: 1000, placeholder: 'مثلاً ۵۰۰۰۰۰ — خالی = فقط نوع پاکت' });
           var hChips = h('div', { class: 'chips' }, [24, 48, 72, 168].map(function (n) { return h('button', { class: 'chip', onclick: function () { hours.value = n; refreshAnnounce(); } }, fa(n) + ' ساعت'); }));
@@ -3387,11 +3394,13 @@
               var dd = parseInt(days.value, 10) || 3;
               block = ' 🥇 ' + fa(dd) + ' روز VIP\n 🥈 ' + fa(Math.max(1, Math.floor(dd * 0.6))) + ' روز VIP\n 🥉 ' + fa(Math.max(1, Math.floor(dd * 0.3))) + ' روز VIP';
             }
-            return '🏆 *چالش «فضول‌گیر برتر» اعلام شد!*\n\n🎁 *پاداش ها:*\n' + block + '\n\n⏰ مدت چالش: *' + fa(hh) + ' ساعت* شمارش رسمی\n🕛 شروع شمارش: فردا ساعت ' + faDigits(startTime.value || '00:00') + ' به وقت تهران\n\n⚙️ *قانون ساده:* هر فضول جدید (کسی که اولین‌بار وارد ربات می‌شه) که روی لینک تلهٔ تو کلیک کنه، یک امتیاز برای تو ثبت می‌شه. هرکی در پایان بیشترین فضول جدید رو گرفته باشه، برنده‌ست!\n\n💡 از همین حالا تله‌ات رو آماده کن و لینکت رو همه‌جا پخش کن!\n⬇️ جزئیات و جدول رقبا رو از دکمهٔ «🏆 فضول‌گیر برتر» در منو دنبال کن.';
+            var dayLabel = (startDay.value && startDay.value !== tomorrowISO()) ? faDigits(startDay.value) : 'فردا';
+            return '🏆 *چالش «فضول‌گیر برتر» اعلام شد!*\n\n🎁 *پاداش ها:*\n' + block + '\n\n⏰ مدت چالش: *' + fa(hh) + ' ساعت* شمارش رسمی\n🕛 شروع شمارش: ' + dayLabel + ' ساعت ' + faDigits(startTime.value || '00:00') + ' به وقت تهران\n\n⚙️ *قانون ساده:* هر فضول جدید (کسی که اولین‌بار وارد ربات می‌شه) که روی لینک تلهٔ تو کلیک کنه، یک امتیاز برای تو ثبت می‌شه. هرکی در پایان بیشترین فضول جدید رو گرفته باشه، برنده‌ست!\n\n💡 از همین حالا تله‌ات رو آماده کن و لینکت رو همه‌جا پخش کن!\n⬇️ جزئیات و جدول رقبا رو از دکمهٔ «🏆 فضول‌گیر برتر» در منو دنبال کن.';
           }
           function refreshAnnounce() { if (!announceDirty) announce.value = defaultAnnounce(); }
           hours.addEventListener('input', refreshAnnounce);
           startTime.addEventListener('input', refreshAnnounce);
+          startDay.addEventListener('input', refreshAnnounce);
           days.addEventListener('input', refreshAnnounce);
           amount.addEventListener('input', refreshAnnounce);
           refreshAnnounce();
@@ -3399,7 +3408,9 @@
             title: 'شروع چالش فضول‌گیر برتر',
             body: h('div', { class: 'stack' },
               h('div', { class: 'field' }, h('label', null, '۱) مدت شمارش (ساعت)'), hChips, hours),
-              h('div', { class: 'field' }, h('label', null, 'ساعت شروع فردا (به وقت تهران)'), startTime,
+              h('div', { class: 'field' }, h('label', null, 'روز شروع شمارش (به وقت تهران)'), startDay,
+                h('div', { class: 'hint' }, 'پیش‌فرض فردا؛ هر روز دلخواهی را می‌توانی انتخاب کنی')),
+              h('div', { class: 'field' }, h('label', null, 'ساعت شروع (به وقت تهران)'), startTime,
                 h('div', { class: 'hint' }, 'از ۰۰:۰۰ تا ۲۳:۵۹؛ مدت چالش از همین ساعت محاسبه می‌شود')),
               h('div', { class: 'field' }, h('label', null, '۲) نوع جایزه'), h('div', { class: 'seg' }, segVip, segEnv), fVip, fEnv),
               h('div', { class: 'field' },
@@ -3407,12 +3418,15 @@
                 h('div', { style: 'margin:0 0 8px' }, h('button', { class: 'chip', onclick: function () { announceDirty = false; refreshAnnounce(); toast('متن پیش‌فرض بازگردانی شد', 'success'); } }, '↺ بازگردانی پیش‌فرض')),
                 announce,
                 h('div', { class: 'hint' }, h('span', null, 'همین متن عیناً و بلافاصله برای همهٔ کاربران ارسال می‌شود'))),
-              h('div', { class: 'small muted' }, 'اعلان شروع بلافاصله برای همه ارسال می‌شود؛ شمارش از ساعت انتخاب‌شدهٔ فردا به وقت تهران آغاز و در پایان، خودکار تسویه می‌شود.')),
+              h('div', { class: 'small muted' }, 'اعلان شروع بلافاصله برای همه ارسال می‌شود؛ شمارش از روز و ساعت انتخاب‌شده به وقت تهران آغاز و در پایان، خودکار تسویه می‌شود.')),
             actions: [{ text: 'شروع چالش', icon: 'target', onClick: function (close, btn) {
               if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(startTime.value)) { toast('ساعت شروع معتبر انتخاب کنید', 'error'); return; }
+              if (!startDay.value) { toast('روز شروع را انتخاب کنید', 'error'); return; }
+              if (startDay.value < new Date().toISOString().slice(0, 10)) { toast('روز شروع نمی‌تواند در گذشته باشد', 'error'); return; }
               withLoading(btn, api('/admin/challenge', { method: 'POST', body: {
                 action: 'start',
                 start_time: startTime.value,
+                start_day: startDay.value,
                 hours: parseInt(hours.value, 10),
                 reward_days: parseInt(days.value, 10),
                 reward_type: typeVal,

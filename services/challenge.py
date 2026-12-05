@@ -25,9 +25,65 @@ def normalize_start_time(value: str = "00:00") -> str:
     return value
 
 
-def window(current: datetime, hours: int, start_time: str = "00:00"):
+def normalize_start_day(value, current: datetime = None) -> str:
+    """روز شروع چالش → تاریخ میلادی ISO (YYYY-MM-DD) به وقت تهران.
+
+    ورودی پذیرفته‌شده (ارقام فارسی/لاتین):
+      - «۱»، «۲» … : چند روز بعد از امروز (۱ = فردا — پیش‌فرض رفتار قدیمی)
+      - تاریخ شمسی «۱۴۰۴/۰۹/۱۴» یا «1404-09-14»
+      - تاریخ میلادی «2026-12-05»
+    خطا می‌دهد اگر روز در گذشته باشد.
+    """
+    from datetime import date as _date
+    import jdatetime
+
+    now_teh = (current if current is not None else datetime.now(timezone.utc)).astimezone(TEHRAN)
+    s = str(value or "").strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    if not s:
+        raise AppError("VALIDATION_ERROR", "روز شروع را وارد کنید؛ نمونه: ۱ (فردا) یا ۱۴۰۴/۰۹/۱۴.", 422)
+
+    target = None
+    if re.fullmatch(r"[0-9]{1,3}", s):
+        n = int(s)
+        if not (1 <= n <= 365):
+            raise AppError("VALIDATION_ERROR", "تعداد روز بعد باید بین ۱ تا ۳۶۵ باشد (۱ = فردا).", 422)
+        target = (now_teh + timedelta(days=n)).date()
+    else:
+        m = re.fullmatch(r"([0-9]{4})[/\-\.]([0-9]{1,2})[/\-\.]([0-9]{1,2})", s)
+        if not m:
+            raise AppError("VALIDATION_ERROR",
+                           "روز شروع را با عدد (۱ = فردا) یا تاریخ شمسی مثل ۱۴۰۴/۰۹/۱۴ وارد کنید.", 422)
+        y, mo, d = (int(x) for x in m.groups())
+        try:
+            if y > 1700:  # میلادی
+                target = _date(y, mo, d)
+            else:  # شمسی
+                target = jdatetime.date(y, mo, d).togregorian()
+        except ValueError:
+            raise AppError("VALIDATION_ERROR", "تاریخ واردشده معتبر نیست.", 422)
+
+    if target < now_teh.date():
+        raise AppError("VALIDATION_ERROR", "روز شروع در گذشته است؛ امروز یا روزهای بعد را انتخاب کنید.", 422)
+    return target.isoformat()
+
+
+def window(current: datetime, hours: int, start_time: str = "00:00", start_day: str = None):
+    """پنجرهٔ زمانی چالش.
+
+    start_day (اختیاری): تاریخ ISO روز شروع به وقت تهران؛ خالی = رفتار قدیمی (فردا).
+    """
     hour, minute = map(int, normalize_start_time(start_time).split(":"))
-    start = current.astimezone(TEHRAN).replace(hour=hour, minute=minute, second=0, microsecond=0) + timedelta(days=1)
+    base = current.astimezone(TEHRAN).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if start_day:
+        try:
+            day = datetime.strptime(str(start_day)[:10], "%Y-%m-%d").date()
+        except ValueError:
+            raise AppError("VALIDATION_ERROR", "روز شروع باید به شکل YYYY-MM-DD باشد.", 422)
+        start = datetime.combine(day, base.time(), tzinfo=TEHRAN)
+        if start < current.astimezone(TEHRAN).replace(second=0, microsecond=0):
+            raise AppError("VALIDATION_ERROR", "روز/ساعت شروع در گذشته است؛ امروز (با ساعت آینده) یا بعدتر را انتخاب کنید.", 422)
+    else:
+        start = base + timedelta(days=1)
     end = start + timedelta(hours=int(hours))
     return (start.astimezone(timezone.utc).strftime(FMT),
             end.astimezone(timezone.utc).strftime(FMT), start, end)
