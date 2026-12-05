@@ -599,6 +599,42 @@ def escape_md(text: str) -> str:
     s = str(text)
     return s.replace("\\", "\\\\").replace("*", "\\*").replace("_", "\\_").replace("`", "\\`")
 
+# ====== نمایش لینک‌کلیک‌شدنی کاربر (شناسه/نام کاربری) ======
+# در بله، tg://user?id= شناسهٔ عددی را قابل کلیک می‌کند و @نام کاربری با ble.ir لینک می‌شود.
+# نسخهٔ HTML برای پیام‌هایی که parse_mode="HTML" دارند است؛ نسخهٔ md برای بقیهٔ پیام‌ها.
+import html as _html_mod
+
+def md_id_link(uid) -> str:
+    """شناسهٔ عددی کاربر به‌صورت لینک کلیک‌شدنی در متن Markdown.
+    فقط رقم داخل لینک می‌رود → نیازی به escape نیست و همیشه parse می‌شود."""
+    try:
+        n = int(uid)
+    except (TypeError, ValueError):
+        return str(uid)
+    return f"[{n}](tg://user?id={n})"
+
+def html_id_link(uid) -> str:
+    """شناسهٔ عددی کاربر به‌صورت لینک کلیک‌شدنی در متن HTML."""
+    try:
+        n = int(uid)
+    except (TypeError, ValueError):
+        return _html_mod.escape(str(uid))
+    return f'<a href="tg://user?id={n}">{n}</a>'
+
+def html_uname_link(username) -> str:
+    """@نام کاربری به‌صورت لینک به پروفایل در متن HTML (بدون escape بک‌اسلشِ مارک‌داون)."""
+    if not username:
+        return "ندارد"
+    u = _html_mod.escape(str(username))
+    return f'<a href="https://ble.ir/{u}">@{u}</a>'
+
+def html_to_plain(text: str) -> str:
+    """تبدیل متن HTML سادهٔ ما به متن خام — فالبک ارسال وقتی parse_mode HTML پذیرفته نشد."""
+    s = str(text or "")
+    s = re.sub(r'<a href="[^"]*">(.*?)</a>', r'\1', s, flags=re.S)
+    s = s.replace("<b>", "").replace("</b>", "")
+    return _html_mod.unescape(s)
+
 # ====== کوتاه‌سازی شناسه (Base62) ======
 BASE62_CHARS = string.digits + string.ascii_uppercase + string.ascii_lowercase
 def rank_emoji_display(rank: int) -> str:
@@ -2552,19 +2588,30 @@ def maybe_daily_login_xp(user_id, chat_id=None):
 
 # ====== توابع کمکی ======
 def fmt_id(uid, vip, owner_id=None):
-    """نمایش شناسه — VIP یا باز شدهٔ تکی (reveal)."""
+    """نمایش شناسه — VIP یا باز شدهٔ تکی (reveal).
+    v5.4: شناسه به‌صورت لینک کلیک‌شدنی (tg://user?id=) نمایش داده می‌شود."""
     if vip:
-        return f"*{uid}*"
+        return md_id_link(uid)
     if owner_id is not None and db.is_revealed(owner_id, uid):
-        return f"*{uid}* 🔓"
+        return md_id_link(uid) + " 🔓"
     return "🔒 (فقط VIP)"
 
 def fmt_uname(uname, vip, owner_id=None, uid=None):
+    """نمایش @نام کاربری — v5.4: لینک به پروفایل (ble.ir) وقتی امن باشد."""
+    shown = False
     if vip:
-        return f"@{uname}" if uname else "ندارد"
-    if owner_id is not None and uid is not None and db.is_revealed(owner_id, uid):
-        return f"@{uname}" if uname else "ندارد"
-    return "🔒 (فقط VIP)"
+        shown = True
+    elif owner_id is not None and uid is not None and db.is_revealed(owner_id, uid):
+        shown = True
+    if not shown:
+        return "🔒 (فقط VIP)"
+    if not uname:
+        return "ندارد"
+    u = str(uname)
+    # فقط نام‌های بدون کاراکتر مارک‌داون لینک می‌شوند تا نیازی به escape نباشد و parse همیشه سالم بماند
+    if re.fullmatch(r"[A-Za-z0-9]+", u):
+        return f"[@{u}](https://ble.ir/{u})"
+    return f"@{escape_md(u)}"
 
 def _add_reveal_button(markup, owner_id, clicker_id, vip_owner):
     """افزودن دکمهٔ «باز کردن هویت» برای غیر-VIP (پرداخت در لحظهٔ اوج)."""
@@ -2637,6 +2684,52 @@ def get_support_sessions_list():
 def is_support_sessions_empty():
     with support_lock:
         return not support_sessions
+
+# ====== پیام/دکمه‌های پشتیبانی برای ادمین (مشترک بین متن و مدیا) ======
+def _support_admin_meta(chat_id, prio=False, body=None):
+    """متن متادیتای «پیام پشتیبانی» برای ادمین — نسخهٔ HTML.
+
+    شناسه و نام کاربری لینک‌کلیک‌شدنی می‌شوند (tg://user?id= و ble.ir) و
+    نام‌ها با _ یا * دیگر باعث نمایش بک‌اسلش یا شکست parse نمی‌شوند.
+    """
+    u = db.get_user_basic(chat_id)
+    name = u['first_name'] if u and u['first_name'] else "بی‌نام"
+    username = u['username'] if u and u['username'] else None
+    total_clicks = db.get_clicks_count(chat_id)
+    distinct_snoops = db.get_distinct_snoop_count(chat_id)
+    is_active_vip = db.is_vip(chat_id)
+    # رفع باگ: +1 حذف شد — get_vip_days_left روزهای باقی‌مانده واقعی را برمی‌گرداند
+    days_left = db.get_vip_days_left(chat_id)
+    vip_str = f"👑 {to_persian_digits(days_left)} روز" if is_active_vip else "غیرفعال"
+    prio_line = "\n⚡️ <b>اولویت VIP</b>" if prio else ""
+    lines = [
+        f"📩 <b>پیام پشتیبانی</b>{prio_line}",
+        f"👤 {_html_mod.escape(name)}",
+        f"🆔 {html_id_link(chat_id)}",
+        f"📎 {html_uname_link(username)}",
+        f"👑 فضول: {to_persian_int(distinct_snoops)}",
+        f"🖱️ کلیک: {to_persian_int(total_clicks)}",
+        f"🏅 VIP: {vip_str}",
+    ]
+    if body is not None:
+        lines.append("")
+        lines.append(f"💬 متن: {_html_mod.escape(str(body))}")
+    return "\n".join(lines)
+
+def _support_admin_markup(uid):
+    """دکمه‌های زیر پیام پشتیبانی برای ادمین:
+    پاسخ (اصلی)، پروفایل، افزودن/کاهش VIP و اخطار (همان اخطار ۳×۳)."""
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    markup.row(
+        types.InlineKeyboardButton("📞 پاسخ", callback_data=f"support_reply_{uid}", style="primary"),
+        types.InlineKeyboardButton("👤 پروفایل", callback_data=f"user_detail_{uid}"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("➕ VIP", callback_data=f"admin_action_vip_{uid}", style="success"),
+        types.InlineKeyboardButton("➖ VIP", callback_data=f"admin_action_vipminus_{uid}"),
+        types.InlineKeyboardButton("⚠️ اخطار", callback_data=f"admin_warn_{uid}", style="danger"),
+    )
+    return markup
 
 # ====== توابع اد اجباری ======
 # ====== کش عضویت کانال اجباری (۵ دقیقه) ======
@@ -2966,8 +3059,8 @@ def main_menu(user_id=None):
         )
     else:
         # ── چیدمان عادی (گزینهٔ ۲ کاربر — فروش‌محور) ──
-        # سطر ۱: CTA تمام‌عرض
-        m.add(types.InlineKeyboardButton("💎 فعال‌سازی کارت طلایی", callback_data="buy_vip_menu"))
+        # سطر ۱: CTA تمام‌عرض (اقدام اصلی → رنگ primary بله)
+        m.add(types.InlineKeyboardButton("💎 فعال‌سازی کارت طلایی", callback_data="buy_vip_menu", style="primary"))
         # سطر ۲: شکار
         m.add(
             types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show"),
@@ -2994,7 +3087,7 @@ def main_menu(user_id=None):
     except Exception:
         ch_status = ""
     if ch_status in ("scheduled", "active"):
-        m.add(types.InlineKeyboardButton("🏆 فضول‌گیر برتر", callback_data="challenge_info"))
+        m.add(types.InlineKeyboardButton("🏆 فضول‌گیر برتر", callback_data="challenge_info", style="primary"))
     if user_id == ADMIN_ID:
         m.add(types.InlineKeyboardButton("🔐 پنل ادمین", callback_data="admin_panel"))
     # v4.0 (fozol-pro): دکمهٔ شیشه‌ای مینی‌اپ — آخرین سطر منوی اصلی
@@ -3717,12 +3810,13 @@ def show_user_detail(chat_id, target_id, message_id, info):
     is_hidden = db.is_hide_leaderboard(target_id)
     leaderboard_status = "مخفی" if is_hidden else "عمومی"
 
+    # v5.4: نسخهٔ HTML — شناسه و نام کاربری لینک‌کلیک‌شدنی (بدون نمایش بک‌اسلش)
     text = texts.ADMIN_USER_DETAIL.format(
-        user_id=target_id, name=escape_md(user['first_name'] or 'ندارد'),
-        username=escape_md(user['username'] or 'ندارد'),
+        user_id=target_id, name=_html_mod.escape(user['first_name'] or 'ندارد'),
+        username=html_uname_link(user['username']),
         blocked="مسدود" if user['blocked'] else "فعال",
-        vip_status=vip_status,
-        vip_sources=info.get('vip_sources') or "—",
+        vip_status=_html_mod.escape(str(vip_status)),
+        vip_sources=_html_mod.escape(str(info.get('vip_sources') or "—")),
         total_clicks=info['total_clicks'],
         snoop_count=info['snoop_count'],
         join_date="نامشخص",
@@ -3732,26 +3826,26 @@ def show_user_detail(chat_id, target_id, message_id, info):
 
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton("🚫 مسدود", callback_data=f"admin_action_block_{target_id}"),
-        types.InlineKeyboardButton("✅ رفع مسدود", callback_data=f"admin_action_unblock_{target_id}")
+        types.InlineKeyboardButton("🚫 مسدود", callback_data=f"admin_action_block_{target_id}", style="danger"),
+        types.InlineKeyboardButton("✅ رفع مسدود", callback_data=f"admin_action_unblock_{target_id}", style="success")
     )
     # v3.16: کنترل کامل VIP — افزودن / کاهش / لغو کامل
     markup.add(
-        types.InlineKeyboardButton("➕ افزودن VIP", callback_data=f"admin_action_vip_{target_id}"),
+        types.InlineKeyboardButton("➕ افزودن VIP", callback_data=f"admin_action_vip_{target_id}", style="success"),
         types.InlineKeyboardButton("➖ کاهش VIP", callback_data=f"admin_action_vipminus_{target_id}")
     )
     markup.add(
-        types.InlineKeyboardButton("❌ لغو کامل VIP", callback_data=f"admin_action_viprevoke_{target_id}"),
+        types.InlineKeyboardButton("❌ لغو کامل VIP", callback_data=f"admin_action_viprevoke_{target_id}", style="danger"),
         types.InlineKeyboardButton("✉️ پیام", callback_data=f"admin_action_message_{target_id}")
     )
     # v4.7 (اخطار به کاربر): همان جریان اخطار ربات — اخطار سوم خودکار مسدود می‌کند
     markup.add(
-        types.InlineKeyboardButton("⚠️ اخطار به کاربر", callback_data=f"admin_warn_{target_id}"),
+        types.InlineKeyboardButton("⚠️ اخطار به کاربر", callback_data=f"admin_warn_{target_id}", style="danger"),
         types.InlineKeyboardButton("🔄 بازنشانی اخطارها", callback_data=f"admin_resetwarns_{target_id}")
     )
     markup.add(types.InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="admin_userlist_page_1"))
     markup.add(types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
-    safe_edit_text(text, chat_id, message_id, reply_markup=markup)
+    safe_edit_text(text, chat_id, message_id, reply_markup=markup, parse_mode="HTML")
 
 def show_admin_transactions(chat_id, page, message_id):
     limit = 10; offset = (page-1)*limit
@@ -4218,7 +4312,7 @@ def _start_cmd_impl(message):
                 bot.reply_to(message,
                     f"🧪 *حالت تست — ادمین خودکار*\n\n"
                     f"شما به‌عنوان اولین کاربر، ادمین این ربات شدید!\n"
-                    f"🆔 شناسه چت شما: `{chat_id}`\n\n"
+                    f"🆔 شناسه چت شما: {md_id_link(chat_id)}\n\n"
                     f"برای دسترسی به پنل ادمین، روی /panel بزنید.",
                     parse_mode="Markdown")
             except Exception as e:
@@ -5185,28 +5279,49 @@ def _text_handler_inner(message):
             except AppError as exc:
                 bot.reply_to(message, str(exc), reply_markup=cancel_markup())
                 return
-            set_user_state(chat_id, ('admin_challenge_prize', (state[1], start_time)))
+            # v5.4: بعد از ساعت، روز شروع هم پرسیده می‌شود تا زمان‌بندی کامل قابل تنظیم باشد
+            set_user_state(chat_id, ('admin_challenge_start_day', (state[1], start_time)))
+            bot.reply_to(message, texts.ADMIN_CHALLENGE_ASK_START_DAY, reply_markup=cancel_markup())
+            return
+
+        elif state[0] == 'admin_challenge_start_day':
+            from services.challenge import normalize_start_day
+            from services.common import AppError
+            hours_val, start_time = state[1]
+            try:
+                start_day = normalize_start_day(text)
+            except AppError as exc:
+                bot.reply_to(message, str(exc), reply_markup=cancel_markup())
+                set_user_state(chat_id, ('admin_challenge_start_day', (hours_val, start_time)))
+                return
+            set_user_state(chat_id, ('admin_challenge_prize', (hours_val, start_time, start_day)))
             bot.reply_to(message, texts.ADMIN_CHALLENGE_ASK_PRIZE, reply_markup=cancel_markup())
             return
 
         elif state[0] == 'admin_challenge_prize':
             # v3.18: جایزهٔ نفر اول به روز VIP (۱ تا ۳۶۵) → نمایش خلاصه و درخواست تأیید
             clear_user_state(chat_id)
-            hours_val, start_time = state[1]
+            hours_val, start_time, start_day = state[1]
             cleaned = text.strip()
             for i, d in enumerate(PERSIAN_DIGITS):
                 cleaned = cleaned.replace(d, str(i))
             if not cleaned.isdigit() or not (1 <= int(cleaned) <= 365):
                 bot.reply_to(message, "❌ عدد نامعتبر (۱ تا ۳۶۵ روز). دوباره بفرست:", reply_markup=cancel_markup())
-                set_user_state(chat_id, ('admin_challenge_prize', (hours_val, start_time)))
+                set_user_state(chat_id, ('admin_challenge_prize', (hours_val, start_time, start_day)))
                 return
             prize_val = int(cleaned)
-            # پیش‌نمایش پنجرهٔ شمارش در ساعت انتخاب‌شدهٔ فردا تهران
-            preview = _challenge_start_challenge_preview(hours_val, prize_val, start_time)
-            set_user_state(chat_id, ('admin_challenge_confirm', (hours_val, prize_val, start_time)))
+            # پیش‌نمایش پنجرهٔ شمارش در روز و ساعت انتخاب‌شده به وقت تهران
+            try:
+                preview = _challenge_start_challenge_preview(hours_val, prize_val, start_time, start_day=start_day)
+            except AppError as exc:
+                bot.reply_to(message, str(exc), reply_markup=cancel_markup())
+                set_user_state(chat_id, ('admin_challenge_start_day', (hours_val, start_time)))
+                bot.reply_to(message, texts.ADMIN_CHALLENGE_ASK_START_DAY, reply_markup=cancel_markup())
+                return
+            set_user_state(chat_id, ('admin_challenge_confirm', (hours_val, prize_val, start_time, start_day)))
             conf_markup = types.InlineKeyboardMarkup(row_width=1)
-            conf_markup.add(types.InlineKeyboardButton("✅ بله، شروع کن و به همه اطلاع بده", callback_data="admin_challenge_go"))
-            conf_markup.add(types.InlineKeyboardButton("❌ انصراف", callback_data="cancel_state"))
+            conf_markup.add(types.InlineKeyboardButton("✅ بله، شروع کن و به همه اطلاع بده", callback_data="admin_challenge_go", style="success"))
+            conf_markup.add(types.InlineKeyboardButton("❌ انصراف", callback_data="cancel_state", style="danger"))
             bot.reply_to(message, texts.ADMIN_CHALLENGE_CONFIRM.format(
                 hours=to_persian_digits(hours_val),
                 **_challenge_prize_dict(prize_val),
@@ -5411,8 +5526,8 @@ def _text_handler_inner(message):
     target_id = pop_admin_reply(chat_id)
     if target_id is not None:
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("📞 پاسخ", callback_data=f"support_reply_{ADMIN_ID}"),
-                   types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit"))
+        markup.add(types.InlineKeyboardButton("📞 پاسخ", callback_data=f"support_reply_{ADMIN_ID}", style="primary"),
+                   types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit", style="danger"))
         # رفع باگ: اگر کاربر ربات را بلاک کرده، ارسال خطا می‌دهد
         try:
             # v3.16: escape متن ادمین — جلوگیری از شکستن Markdown با _ و * و ارسال ناموفق
@@ -5434,23 +5549,21 @@ def _text_handler_inner(message):
         return
 
     if is_support_session(chat_id):
-        u = db.get_user_basic(chat_id)
-        name = u['first_name'] if u and u['first_name'] else "بی‌نام"
-        username = u['username'] if u and u['username'] else None
-        total_clicks = db.get_clicks_count(chat_id); distinct_snoops = db.get_distinct_snoop_count(chat_id)
-        is_active_vip = db.is_vip(chat_id)
-        vip_status = "فعال" if is_active_vip else "غیرفعال"
-        # رفع باگ: +1 حذف شد — get_vip_days_left روزهای باقی‌مانده واقعی را برمی‌گرداند
-        days_left = db.get_vip_days_left(chat_id)
-        vip_str = f"👑 {to_persian_digits(days_left)} روز" if vip_status == "فعال" else vip_status
-        admin_msg = (f"📩 *پیام پشتیبانی*\n"
-                     f"👤 {escape_md(name)}\n🆔 {chat_id}\n📎 @{escape_md(username) if username else 'ندارد'}\n"
-                     f"👑 فضول: {distinct_snoops}\n🖱️ کلیک: {total_clicks}\n🏅 VIP: {vip_str}\n\n"
-                     f"💬 متن: {escape_md(text)}")
-        markup = types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("📞 پاسخ", callback_data=f"support_reply_{chat_id}"))
-        bot.send_message(ADMIN_ID, admin_msg, reply_markup=markup)
+        # v5.4: نمایش لینک‌کلیک‌شدنی شناسه/نام کاربری + دکمه‌های پروفایل، VIP و اخطار
+        admin_msg = _support_admin_meta(chat_id, body=text)
+        markup = _support_admin_markup(chat_id)
+        try:
+            bot.send_message(ADMIN_ID, admin_msg, reply_markup=markup, parse_mode="HTML")
+        except Exception as e:
+            logger.error(f"Support meta send error: {e}")
+            # فالبک: بدون لینک و بدون HTML تا پیام ادمین گم نشود
+            try:
+                bot.send_message(ADMIN_ID, html_to_plain(_support_admin_meta(chat_id, body=text)),
+                                 reply_markup=markup)
+            except Exception:
+                pass
         markup_user = types.InlineKeyboardMarkup(row_width=2)
-        markup_user.add(types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit"),
+        markup_user.add(types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit", style="danger"),
                         types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
         set_support_partner(chat_id, ADMIN_ID)    
         set_support_partner(ADMIN_ID, chat_id)    
@@ -5629,8 +5742,8 @@ def _admin_media_reply(message, target_id):
     + برچسب «پاسخ مدیر» و دکمه‌های پاسخ/خروج برای کاربر."""
     chat_id = message.chat.id
     markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("📞 پاسخ", callback_data=f"support_reply_{ADMIN_ID}"),
-               types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit"))
+    markup.add(types.InlineKeyboardButton("📞 پاسخ", callback_data=f"support_reply_{ADMIN_ID}", style="primary"),
+               types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit", style="danger"))
     caption = message.caption or ""
     footer = "📩 *پاسخ مدیر*"
     new_caption = None
@@ -5699,28 +5812,24 @@ def _forward_support_message_to_admin(message):
         bot.forward_message(ADMIN_ID, from_chat_id=chat_id, message_id=message.message_id)
 
         # ارسال متادیتای کاربر به‌عنوان پیام جداگانه (کوتاه)
-        u = db.get_user_basic(chat_id)
-        name = u['first_name'] if u and u['first_name'] else "بی‌نام"
-        username = u['username'] if u and u['username'] else None
-        total_clicks = db.get_clicks_count(chat_id)
-        distinct_snoops = db.get_distinct_snoop_count(chat_id)
-        is_active_vip = db.is_vip(chat_id)
-        vip_status = "فعال" if is_active_vip else "غیرفعال"
-        # رفع باگ: +1 حذف شد — get_vip_days_left روزهای باقی‌مانده واقعی را برمی‌گرداند
-        days_left = db.get_vip_days_left(chat_id)
-        vip_str = f"👑 {to_persian_digits(days_left)} روز" if vip_status == "فعال" else vip_status
-
         # v4.4: پشتیبانی اولویت‌دار VIP — برچسب ⚡️ روی پیام‌های کاربر VIP
-        prio_line = "\n⚡️ *اولویت VIP*" if is_active_vip else ""
-        admin_meta = (f"📩 *پیام پشتیبانی*{prio_line}\n"
-                      f"👤 {escape_md(name)}\n🆔 {to_persian_digits(chat_id)}\n📎 @{escape_md(username) if username else 'ندارد'}\n"
-                      f"👑 فضول: {to_persian_int(distinct_snoops)}\n🖱️ کلیک: {to_persian_int(total_clicks)}\n🏅 VIP: {vip_str}")
-        markup = types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("📞 پاسخ", callback_data=f"support_reply_{chat_id}"))
-        bot.send_message(ADMIN_ID, admin_meta, reply_markup=markup)
+        # v5.4: نمایش لینک‌کلیک‌شدنی شناسه/نام کاربری (HTML) + دکمه‌های پروفایل، VIP و اخطار
+        is_active_vip = db.is_vip(chat_id)
+        admin_meta = _support_admin_meta(chat_id, prio=is_active_vip)
+        markup = _support_admin_markup(chat_id)
+        try:
+            bot.send_message(ADMIN_ID, admin_meta, reply_markup=markup, parse_mode="HTML")
+        except Exception as meta_err:
+            logger.error(f"Support meta send error: {meta_err}")
+            try:
+                # فالبک: بدون لینک و بدون HTML تا پیام ادمین گم نشود
+                bot.send_message(ADMIN_ID, html_to_plain(admin_meta), reply_markup=markup)
+            except Exception:
+                pass
 
         # تأیید به کاربر
         markup_user = types.InlineKeyboardMarkup(row_width=2)
-        markup_user.add(types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit"),
+        markup_user.add(types.InlineKeyboardButton("🚪 خروج از پشتیبانی", callback_data="support_exit", style="danger"),
                         types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
         set_support_partner(chat_id, ADMIN_ID)
         set_support_partner(ADMIN_ID, chat_id)
@@ -6521,8 +6630,8 @@ def handle_original_callback(callback_data, chat_id, user_id, message_id=None):
             f"📋 *اطلاعات من*\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
             f"👤 {display_name}\n"
-            f"🆔 {to_persian_digits(user_id)}\n"
-            f"📎 @{u.username or 'ندارد'}\n\n"
+            f"🆔 {md_id_link(user_id)}\n"
+            f"📎 @{escape_md(u.username) if u.username else 'ندارد'}\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📈 *آمار*\n"
             f"👑 فضول: {to_persian_int(snoop_count)}\n"
@@ -7465,7 +7574,7 @@ def _callback_handler_impl(call):
                     markup = types.InlineKeyboardMarkup(row_width=1)
                     markup.add(types.InlineKeyboardButton("🏆 جدول برترین‌ها (۱۰ نفر)", callback_data="admin_challenge_top"))
                     markup.add(types.InlineKeyboardButton("🔄 بروزرسانی", callback_data="admin_challenge_menu"))
-                    markup.add(types.InlineKeyboardButton("❌ لغو فوری چالش", callback_data="admin_challenge_cancel"))
+                    markup.add(types.InlineKeyboardButton("❌ لغو فوری چالش", callback_data="admin_challenge_cancel", style="danger"))
                     markup.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="admin_cat_events"))
                 else:
                     text = texts.ADMIN_CHALLENGE_MENU_IDLE
@@ -7516,7 +7625,8 @@ def _callback_handler_impl(call):
                 if not st or st[0] != 'admin_challenge_confirm':
                     bot.answer_callback_query(call.id, "⏱️ زمان تأیید منقضی شد — دوباره استارت کن.", show_alert=True)
                     return
-                hours_val, prize_val, start_time = st[1]
+                # v5.4: (ساعت، روز شروع) هم در state تأیید نگه داشته می‌شود
+                hours_val, prize_val, start_time, start_day = st[1]
                 if get_challenge_status() in ("scheduled", "active"):
                     clear_user_state(chat_id)
                     bot.answer_callback_query(call.id, "⚠️ چالش دیگری فعال است.", show_alert=True)
@@ -7524,7 +7634,8 @@ def _callback_handler_impl(call):
                 clear_user_state(chat_id)
                 from services.common import AppError
                 try:
-                    _s, _e, count_start_fa, end_fa = _challenge_start_challenge(hours_val, prize_val, start_time)
+                    _s, _e, count_start_fa, end_fa = _challenge_start_challenge(hours_val, prize_val, start_time,
+                                                                                 start_day=start_day)
                 except AppError as exc:
                     bot.answer_callback_query(call.id, str(exc), show_alert=True)
                     return
@@ -7548,7 +7659,7 @@ def _callback_handler_impl(call):
                     bot.answer_callback_query(call.id, "چالش فعالی وجود ندارد.")
                     return
                 confirm_markup = types.InlineKeyboardMarkup(row_width=1)
-                confirm_markup.add(types.InlineKeyboardButton("✅ بله، لغو کن", callback_data="admin_challenge_cancel_ok"))
+                confirm_markup.add(types.InlineKeyboardButton("✅ بله، لغو کن", callback_data="admin_challenge_cancel_ok", style="danger"))
                 confirm_markup.add(types.InlineKeyboardButton("🔙 انصراف", callback_data="admin_challenge_menu"))
                 bot.answer_callback_query(call.id)
                 try:
@@ -7967,7 +8078,7 @@ def _callback_handler_impl(call):
                         return
                     bot.answer_callback_query(call.id)
                     markup = types.InlineKeyboardMarkup()
-                    markup.add(types.InlineKeyboardButton("✅ بله، لغو کن", callback_data=f"admin_viprevoke_ok_{target_id}"))
+                    markup.add(types.InlineKeyboardButton("✅ بله، لغو کن", callback_data=f"admin_viprevoke_ok_{target_id}", style="danger"))
                     markup.add(types.InlineKeyboardButton("🔙 انصراف", callback_data=f"user_detail_{target_id}"))
                     bot.send_message(chat_id,
                                      f"⚠️ مطمئنی می‌خوای VIP کاربر {target_id} به‌طور *کامل* لغو بشه؟\nاین عملیات قابل بازگشت نیست (برای بازگرداندن باید دوباره VIP اضافه کنی).",
@@ -8731,8 +8842,8 @@ def _callback_handler_impl(call):
                     f"📋 *اطلاعات من*\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                     f"👤 {display_name}\n"
-                    f"🆔 {to_persian_digits(user_id)}\n"
-                    f"📎 @{u.username or 'ندارد'}\n\n"
+                    f"🆔 {md_id_link(user_id)}\n"
+                    f"📎 @{escape_md(u.username) if u.username else 'ندارد'}\n\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"📈 *آمار*\n"
                     f"👑 فضول: {to_persian_int(snoop_count)}\n"
@@ -9118,7 +9229,7 @@ def _callback_handler_impl(call):
                 markup = types.InlineKeyboardMarkup(row_width=1)
                 # v4.7 (بخش ارتباط): دکمهٔ کانال اطلاع‌رسانی @fzxinfo — هدایت مستقیم به کانال
                 markup.add(types.InlineKeyboardButton("📢 کانال اطلاع‌رسانی", url="https://ble.ir/fzxinfo"))
-                markup.add(types.InlineKeyboardButton("خروج از پشتیبانی", callback_data="support_exit"))
+                markup.add(types.InlineKeyboardButton("خروج از پشتیبانی", callback_data="support_exit", style="danger"))
                 markup.add(types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
                 bot.answer_callback_query(call.id)
                 bot.send_message(chat_id, "📞 پیامت رو بنویس...", reply_markup=markup)
@@ -9261,7 +9372,7 @@ def _callback_handler_impl(call):
                     return
                 if not db.is_vip(user_id):
                     m = types.InlineKeyboardMarkup(row_width=1)
-                    m.add(types.InlineKeyboardButton("🛒 خرید کارت طلایی", callback_data="buy_vip_menu"))
+                    m.add(types.InlineKeyboardButton("🛒 خرید کارت طلایی", callback_data="buy_vip_menu", style="primary"))
                     m.add(types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
                     bot.send_message(chat_id, texts.WHEEL_VIP_ONLY, reply_markup=m)
                     return
@@ -9400,7 +9511,7 @@ def _callback_handler_impl(call):
                 bot.answer_callback_query(call.id)
                 if not db.is_vip(user_id):
                     m = types.InlineKeyboardMarkup(row_width=1)
-                    m.add(types.InlineKeyboardButton("🛒 خرید کارت طلایی", callback_data="buy_vip_menu"))
+                    m.add(types.InlineKeyboardButton("🛒 خرید کارت طلایی", callback_data="buy_vip_menu", style="primary"))
                     m.add(types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
                     bot.send_message(chat_id, texts.MY_TRAPS_VIP_ONLY, reply_markup=m)
                     return
@@ -9438,7 +9549,7 @@ def _callback_handler_impl(call):
                 bot.answer_callback_query(call.id)
                 if not db.is_vip(user_id):
                     m = types.InlineKeyboardMarkup(row_width=1)
-                    m.add(types.InlineKeyboardButton("🛒 خرید کارت طلایی", callback_data="buy_vip_menu"))
+                    m.add(types.InlineKeyboardButton("🛒 خرید کارت طلایی", callback_data="buy_vip_menu", style="primary"))
                     m.add(types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
                     bot.send_message(chat_id, texts.ANALYTICS_VIP_ONLY, reply_markup=m)
                     return

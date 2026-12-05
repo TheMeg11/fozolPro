@@ -505,7 +505,9 @@ def challenge_view() -> dict:
            "reward_type": (_chal_get("challenge_reward_type", "") or "vip").strip(),
            "reward_amount": _chal_get_int("challenge_reward_amount", 0),
            "announce_text": _chal_get("challenge_announce_text", ""),
-           "start_time": _chal_get("challenge_start_time", "00:00")}
+           "start_time": _chal_get("challenge_start_time", "00:00"),
+           # v5.4: روز شروع (ISO) — برای بازپرکردن فرم مینی‌اپ
+           "start_day": _chal_get("challenge_start_day", "")}
     if win:
         out["start_utc"], out["end_utc"] = win
         try:
@@ -539,11 +541,13 @@ def _challenge_standings(start_utc: str, end_utc: str, limit: int = 10) -> list[
 
 
 def challenge_start(hours: int, reward_days: int, reward_type: str = "vip",
-                    reward_amount: int = 0, announce_text: str = "", start_time: str = "00:00") -> dict:
-    """ساخت وضعیت «scheduled» با کلیدهای ربات — شمارش از ساعت انتخاب‌شدهٔ فردا به وقت تهران.
+                    reward_amount: int = 0, announce_text: str = "", start_time: str = "00:00",
+                    start_day: str | None = None) -> dict:
+    """ساخت وضعیت «scheduled» با کلیدهای ربات — شمارش از روز/ساعت انتخابی به وقت تهران.
     v4.6: جایزه یا «vip» (روز) است یا «envelope» (پاکت — توزیع دستی ادمین پس از پایان)؛
     متن اعلان شروع هم قابل ویرایش است (خالی = متن پیش‌فرض ربات). اعلان بلافاصله توسط
-    حلقهٔ چالش ربات (حداکثر ۶۰ ثانیه بعد) برای همهٔ کاربران پخش می‌شود."""
+    حلقهٔ چالش ربات (حداکثر ۶۰ ثانیه بعد) برای همهٔ کاربران پخش می‌شود.
+    v5.4: start_day (اختیاری) — روز شروع به شکل ISO یا «۱» (= فردا، پیش‌فرض)."""
     if not (1 <= int(hours) <= 168):
         raise AppError("VALIDATION_ERROR", "مدت چالش باید بین ۱ تا ۱۶۸ ساعت باشد.", 422)
     rtype = "envelope" if str(reward_type or "").strip().lower() == "envelope" else "vip"
@@ -562,10 +566,15 @@ def challenge_start(hours: int, reward_days: int, reward_type: str = "vip",
     if status in ("scheduled", "active"):
         raise AppError("BUSY", "یک چالش در جریان است؛ اول آن را لغو کنید.", 409)
     start_time = challenge.normalize_start_time(start_time)
-    start_s, end_s, start_teh, _ = challenge.window(now(), hours, start_time)
+    # v5.4: روز شروع (خالی = فردا — رفتار قدیمی)
+    day_arg = None
+    if start_day not in (None, ""):
+        day_arg = challenge.normalize_start_day(start_day, now())
+    start_s, end_s, start_teh, _ = challenge.window(now(), hours, start_time, start_day=day_arg)
     challenge.schedule({
         "challenge_start_utc": start_s, "challenge_end_utc": end_s,
         "challenge_start_time": start_time, "challenge_hours": int(hours),
+        "challenge_start_day": day_arg or start_teh.date().isoformat(),
         "challenge_reward_days": int(reward_days) if rtype == "vip" else 0,
         "challenge_reward_type": rtype, "challenge_reward_amount": amount,
         "challenge_announce_text": announce, "challenge_date": start_teh.date().isoformat(),

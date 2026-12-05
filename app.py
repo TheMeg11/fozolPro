@@ -212,6 +212,8 @@ class VisibilityIn(BaseModel):
 
 class ChallengeIn(BaseModel):
     start_time: str = Field(default="00:00", max_length=5)
+    # v5.4: روز شروع — ISO (YYYY-MM-DD) یا «۱» (= فردا)؛ خالی = فردا
+    start_day: str | None = Field(default=None, max_length=32)
     action: Literal["start", "cancel"]
     # None هم پذیرفته می‌شود (parseInt نامعتبر در JS → null) — مثل رفتار قبلی، پیش‌فرض اعمال می‌شود
     hours: int | None = Field(default=24, ge=1, le=24 * 60)
@@ -575,7 +577,8 @@ def create_app(bot: Any = None) -> FastAPI:
             # v4.6: نوع جایزه (vip | envelope)، مبلغ پاکت و متن اعلان شروع قابل ویرایش
             return ok(admin_svc.challenge_start(
                 body.hours or 24, body.reward_days or 3, body.reward_type or "vip",
-                body.reward_amount or 0, body.announce_text or "", body.start_time))
+                body.reward_amount or 0, body.announce_text or "", body.start_time,
+                start_day=body.start_day))
         return ok(admin_svc.challenge_cancel())
 
     @app.get("/api/admin/forced-channels")
