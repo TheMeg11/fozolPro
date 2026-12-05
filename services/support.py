@@ -43,16 +43,20 @@ def add_user_message(user_id: int, text: str, media_type: str | None = None, fil
     return {"id": mid, "from": "user", "text": text, "media_type": media_type, "created_at": ts}
 
 
-def add_admin_reply(user_id: int, text: str, deliver: bool = True) -> dict:
-    text = _clean(text)
+def add_admin_reply(user_id: int, text: str, deliver: bool = True,
+                    media_type: str | None = None, file_id: str | None = None) -> dict:
+    """ثبت پاسخ ادمین در صندوق. deliver=False یعنی ارسال قبلاً از مسیر دیگری (مثل چت ربات)
+    انجام شده و فقط باید در صندوق مینی‌اپ ثبت شود (v5.5 — هم‌گام‌سازی دو پلتفرم)."""
+    text = (text or "").strip() if media_type else _clean(text)
     users.get(user_id)
     if deliver:
         bale_api.send_message(user_id, f"💬 پاسخ پشتیبانی:\n\n{text}")
     ts = iso()
     with db.tx() as c:
-        mid = c.execute("INSERT INTO support_messages(user_id, sender, text, read_by_admin, created_at) VALUES(?, 'admin', ?, 1, ?)", (user_id, text, ts)).lastrowid
+        mid = c.execute("INSERT INTO support_messages(user_id, sender, text, media_type, file_id, read_by_admin, created_at) VALUES(?, 'admin', ?, ?, ?, 1, ?)",
+                        (user_id, text, media_type, file_id, ts)).lastrowid
         _touch(c, user_id, "open")
-    return {"id": mid, "from": "admin", "text": text, "created_at": ts}
+    return {"id": mid, "from": "admin", "text": text, "media_type": media_type, "created_at": ts}
 
 
 def messages(user_id: int, mark_read: bool = False, limit: int = 200) -> list[dict]:

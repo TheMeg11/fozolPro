@@ -125,10 +125,10 @@ ANON_MESSAGE_SENT = "👻 نجوا در تاریکی رها شد..."
 
 ADMIN_USER_SEARCH_PROMPT = "🔍 نام، شناسه یا نام‌کاربری روح مورد نظر را وارد کن:"
 ADMIN_USER_LIST_HEADER = "👥 *ارواح ثبت‌شده* (صفحه {page})"
-# نسخهٔ HTML (parse_mode="HTML") — شناسه و نام کاربری لینک‌کلیک‌شدنی می‌شوند
+# نسخهٔ HTML (parse_mode="HTML") — v5.5: شناسه متن ساده است (لینک tg:// در وب بله خراب نمایش داده می‌شد)
 ADMIN_USER_DETAIL = (
     "👤 <b>پرونده کاربر:</b>\n\n"
-    "🆔 شناسه: <a href=\"tg://user?id={user_id}\">{user_id}</a>\n"
+    "🆔 شناسه: {user_id}\n"
     "📛 نام: {name}\n"
     "📎 نام کاربری: {username}\n"
     "🚫 وضعیت: {blocked}\n"

@@ -405,7 +405,10 @@ _bot_edit_message_text = bot.edit_message_text
 
 def safe_edit_text(text, chat_id, message_id, reply_markup=None, **kw):
     """ادیت متن پیام؛ اگر پیام رسانه‌ای باشد (ادیت ممکن نیست) پیام جدید می‌فرستد
-    و پیام قبلی را حذف می‌کند. امضای آرگومان‌ها با bot.edit_message_text یکسان است."""
+    و پیام قبلی را حذف می‌کند. امضای آرگومان‌ها با bot.edit_message_text یکسان است.
+
+    v5.5 (A2): اگر ارسال با parse_mode شکست خورد، یک‌بار نسخهٔ متنیِ بدون تگ تلاش
+    می‌شود تا پنل/پیام هیچ‌وقت گم نشود (قبلاً شکست parse یعنی حذف شدن پیام)."""
     if message_id:
         try:
             _bot_edit_message_text(text, chat_id, message_id, reply_markup=reply_markup, **kw)
@@ -413,11 +416,22 @@ def safe_edit_text(text, chat_id, message_id, reply_markup=None, **kw):
         except Exception:
             pass
     # مسیر فالبک: اول پیام جدید تا پنل هیچ‌وقت گم نشود، بعد حذف قدیمی
+    sent = False
     try:
         bot.send_message(chat_id, text, reply_markup=reply_markup, **kw)
+        sent = True
     except Exception:
-        return
-    if message_id:
+        pass
+    if not sent and kw.get("parse_mode"):
+        # فالبک نهایی: نسخهٔ بدون تگ وقتی parse_mode باعث شکست ارسال شده
+        try:
+            _kw2 = dict(kw)
+            _kw2.pop("parse_mode", None)
+            bot.send_message(chat_id, html_to_plain(text), reply_markup=reply_markup, **_kw2)
+            sent = True
+        except Exception:
+            return
+    if sent and message_id:
         try:
             bot.delete_message(chat_id, message_id)
         except Exception:
@@ -599,27 +613,31 @@ def escape_md(text: str) -> str:
     s = str(text)
     return s.replace("\\", "\\\\").replace("*", "\\*").replace("_", "\\_").replace("`", "\\`")
 
-# ====== نمایش لینک‌کلیک‌شدنی کاربر (شناسه/نام کاربری) ======
-# در بله، tg://user?id= شناسهٔ عددی را قابل کلیک می‌کند و @نام کاربری با ble.ir لینک می‌شود.
+# ====== نمایش شناسه/نام کاربری کاربر (سازگار با اپ بله و وب بله) ======
+# v5.5: لینک tg://user?id= حذف شد — نسخهٔ وب بله اسکیم tg:// را پشتیبانی نمی‌کند و پیام
+# را با تگ‌های خام (<a href=...>) نشان می‌داد. حالا شناسه به‌صورت متن ساده نمایش داده می‌شود
+# که در اپ بله، وب بله و مینی‌اپ همیشه درست دیده می‌شود. @نام کاربری همچنان با https://ble.ir
+# لینک می‌شود (لینک https در همهٔ پلتفرم‌ها کار می‌کند).
 # نسخهٔ HTML برای پیام‌هایی که parse_mode="HTML" دارند است؛ نسخهٔ md برای بقیهٔ پیام‌ها.
 import html as _html_mod
 
 def md_id_link(uid) -> str:
-    """شناسهٔ عددی کاربر به‌صورت لینک کلیک‌شدنی در متن Markdown.
-    فقط رقم داخل لینک می‌رود → نیازی به escape نیست و همیشه parse می‌شود."""
+    """شناسهٔ عددی کاربر — متن ساده (v5.5).
+
+    قبلاً [n](tg://user?id=n) بود که در وب بله تگ خام نمایش داده می‌شد؛
+    متن ساده در همهٔ پلتفرم‌ها درست دیده می‌شود و parse را هم نمی‌شکند."""
     try:
-        n = int(uid)
+        return str(int(uid))
     except (TypeError, ValueError):
         return str(uid)
-    return f"[{n}](tg://user?id={n})"
 
 def html_id_link(uid) -> str:
-    """شناسهٔ عددی کاربر به‌صورت لینک کلیک‌شدنی در متن HTML."""
+    """شناسهٔ عددی کاربر برای پیام‌های HTML — متن ساده با escape امن (v5.5)."""
     try:
         n = int(uid)
     except (TypeError, ValueError):
         return _html_mod.escape(str(uid))
-    return f'<a href="tg://user?id={n}">{n}</a>'
+    return _html_mod.escape(str(n))
 
 def html_uname_link(username) -> str:
     """@نام کاربری به‌صورت لینک به پروفایل در متن HTML (بدون escape بک‌اسلشِ مارک‌داون)."""
@@ -629,10 +647,13 @@ def html_uname_link(username) -> str:
     return f'<a href="https://ble.ir/{u}">@{u}</a>'
 
 def html_to_plain(text: str) -> str:
-    """تبدیل متن HTML سادهٔ ما به متن خام — فالبک ارسال وقتی parse_mode HTML پذیرفته نشد."""
+    """تبدیل متن HTML سادهٔ ما به متن خام — فالبک ارسال وقتی parse_mode HTML پذیرفته نشد.
+
+    v5.5: همهٔ تگ‌ها شسته می‌شوند (قبلاً فقط <b> و <a> حذف می‌شدند) تا در پیام فالبک
+    هیچ تگ خامی باقی نماند و در اپ بله و وب بله یکسان و تمیز دیده شود."""
     s = str(text or "")
-    s = re.sub(r'<a href="[^"]*">(.*?)</a>', r'\1', s, flags=re.S)
-    s = s.replace("<b>", "").replace("</b>", "")
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", "", s)
     return _html_mod.unescape(s)
 
 # ====== کوتاه‌سازی شناسه (Base62) ======
@@ -2589,7 +2610,7 @@ def maybe_daily_login_xp(user_id, chat_id=None):
 # ====== توابع کمکی ======
 def fmt_id(uid, vip, owner_id=None):
     """نمایش شناسه — VIP یا باز شدهٔ تکی (reveal).
-    v5.4: شناسه به‌صورت لینک کلیک‌شدنی (tg://user?id=) نمایش داده می‌شود."""
+    v5.5: شناسه به‌صورت متن ساده نمایش داده می‌شود (tg:// در وب بله خراب نمایش داده می‌شد)."""
     if vip:
         return md_id_link(uid)
     if owner_id is not None and db.is_revealed(owner_id, uid):
@@ -2689,7 +2710,7 @@ def is_support_sessions_empty():
 def _support_admin_meta(chat_id, prio=False, body=None):
     """متن متادیتای «پیام پشتیبانی» برای ادمین — نسخهٔ HTML.
 
-    شناسه و نام کاربری لینک‌کلیک‌شدنی می‌شوند (tg://user?id= و ble.ir) و
+    v5.5: شناسه متن ساده است (لینک tg:// در وب بله به‌صورت تگ خام نمایش داده می‌شد) و
     نام‌ها با _ یا * دیگر باعث نمایش بک‌اسلش یا شکست parse نمی‌شوند.
     """
     u = db.get_user_basic(chat_id)
@@ -3036,50 +3057,51 @@ def main_menu(user_id=None):
         # سطر ۱: دکمهٔ شیشه‌ای — تنها (کالبک: نمایش روز و ساعت باقی‌مانده)
         m.add(types.InlineKeyboardButton("⚜️VIP⚜️", callback_data="vip_time_left"))
         # سطر ۲: قهرمان تمام‌عرض — ابزار اصلی شکار
-        m.add(types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show"))
+        # v5.5: دکمه‌های کلیدی رنگی شدند (primary=آبی، success=سبز، danger=قرمز)
+        m.add(types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show", style="primary"))
         # سطر ۳: شکار و رتبه
         m.add(
-            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1"),
-            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard"),
+            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1", style="primary"),
+            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard", style="success"),
         )
         # سطر ۴: پیشرفت و پاداش — همهٔ جوایز زیر یک دکمه (v3.17)
         m.add(
-            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1"),
-            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu"),
+            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1", style="success"),
+            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu", style="success"),
         )
         # سطر ۵: کارت طلایی و اطلاعات
         m.add(
-            types.InlineKeyboardButton("👑 کارت طلایی", callback_data="vip_info"),
+            types.InlineKeyboardButton("👑 کارت طلایی", callback_data="vip_info", style="primary"),
             types.InlineKeyboardButton("ℹ️ اطلاعات من", callback_data="my_info"),
         )
         # سطر ۶: اطلاع‌رسانی
         m.add(
             types.InlineKeyboardButton("📖 راهنما", callback_data="help"),
-            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support"),
+            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support", style="danger"),
         )
     else:
         # ── چیدمان عادی (گزینهٔ ۲ کاربر — فروش‌محور) ──
         # سطر ۱: CTA تمام‌عرض (اقدام اصلی → رنگ primary بله)
         m.add(types.InlineKeyboardButton("💎 فعال‌سازی کارت طلایی", callback_data="buy_vip_menu", style="primary"))
-        # سطر ۲: شکار
+        # سطر ۲: شکار — v5.5: دکمه‌های کلیدی رنگی شدند
         m.add(
-            types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show"),
-            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1"),
+            types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show", style="primary"),
+            types.InlineKeyboardButton("📋 لیست فضول‌ها", callback_data="snooplist_page_1", style="primary"),
         )
         # سطر ۳: پیشرفت
         m.add(
-            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1"),
-            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard"),
+            types.InlineKeyboardButton("🎯 ماموریت‌ها", callback_data="tasks_page_1", style="success"),
+            types.InlineKeyboardButton("⭐ ستاره‌ها", callback_data="leaderboard", style="success"),
         )
         # سطر ۴: پاداش و اطلاعات — همهٔ جوایز زیر یک دکمه (v3.17)
         m.add(
-            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu"),
+            types.InlineKeyboardButton("🎁 پاداش‌ها", callback_data="rewards_menu", style="success"),
             types.InlineKeyboardButton("ℹ️ اطلاعات من", callback_data="my_info"),
         )
         # سطر ۵: کمک
         m.add(
             types.InlineKeyboardButton("📖 راهنما", callback_data="help"),
-            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support"),
+            types.InlineKeyboardButton("📞 پشتیبانی", callback_data="support", style="danger"),
         )
     # دکمهٔ چالش فضول‌گیر برتر — فقط وقتی ادمین فعال کرده باشد (زمان‌بندی‌شده یا در جریان) (v3.18)
     try:
@@ -5532,6 +5554,13 @@ def _text_handler_inner(message):
         try:
             # v3.16: escape متن ادمین — جلوگیری از شکستن Markdown با _ و * و ارسال ناموفق
             bot.send_message(target_id, f"📩 *پاسخ مدیر:*\n{escape_md(text)}", reply_markup=markup)
+            # v5.5 (A3): ثبت پاسخ ادمین در صندوق پشتیبانی مینی‌اپ — گفتگو در هر دو پلتفرم کامل دیده می‌شود
+            # (deliver=False چون خود ربات همین‌جا ارسال کرده است)
+            try:
+                from services import support as _support_svc
+                _support_svc.add_admin_reply(target_id, text, deliver=False)
+            except Exception as _exc:
+                logger.error(f"Support inbox save (admin reply) error: {_exc}")
             bot.reply_to(message, "📨 پاسخ ارسال شد.", reply_markup=admin_panel_back_markup())
         except ApiTelegramException as e:
             if e.error_code == 403:
@@ -5549,7 +5578,14 @@ def _text_handler_inner(message):
         return
 
     if is_support_session(chat_id):
-        # v5.4: نمایش لینک‌کلیک‌شدنی شناسه/نام کاربری + دکمه‌های پروفایل، VIP و اخطار
+        # v5.5 (A3): ثبت پیام متنی پشتیبانی در صندوق مینی‌اپ — قبلاً فقط مدیا ثبت می‌شد و
+        # گفتگوی مینی‌اپ ناقص می‌ماند. (notify=False چون ادمین همین‌جا با پیام متادیتا خبر می‌شود)
+        try:
+            from services import support as _support_svc
+            _support_svc.add_user_message(chat_id, text, notify=False)
+        except Exception as _exc:
+            logger.error(f"Support inbox save (user text) error: {_exc}")
+        # v5.5: شناسهٔ متن ساده + دکمه‌های پروفایل، VIP و اخطار
         admin_msg = _support_admin_meta(chat_id, body=text)
         markup = _support_admin_markup(chat_id)
         try:
@@ -5784,6 +5820,19 @@ def _admin_media_reply(message, target_id):
             bot.forward_message(target_id, from_chat_id=chat_id, message_id=message.message_id)
         if footer_separate:
             bot.send_message(target_id, footer, reply_markup=markup)
+        # v5.5 (A3): ثبت پاسخ مدیایی ادمین در صندوق پشتیبانی مینی‌اپ (ارسال خودش انجام شده)
+        try:
+            from services import support as _support_svc
+            _ct = getattr(message, "content_type", None)
+            _fid = None
+            if _ct == "photo" and message.photo:
+                _fid = message.photo[-1].file_id
+            elif _ct in ("video", "document", "voice", "audio", "video_note", "sticker", "animation"):
+                _fid = getattr(getattr(message, _ct, None), "file_id", None)
+            if _ct and _ct not in ("location", "contact"):
+                _support_svc.add_admin_reply(target_id, caption, deliver=False, media_type=_ct, file_id=_fid)
+        except Exception as _exc:
+            logger.error(f"Support inbox save (admin media reply) error: {_exc}")
         try:
             bot.reply_to(message, "📨 پاسخ ارسال شد.", reply_markup=admin_panel_back_markup())
         except Exception:
