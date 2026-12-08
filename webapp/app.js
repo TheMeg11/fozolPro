@@ -3016,7 +3016,7 @@
       function speedCard() {
         var sp = (meta && meta.speed) || {};
         var g = sp.gate_rate_per_sec != null ? sp.gate_rate_per_sec : 2.8;
-        var b = sp.bulk_rate_per_sec != null ? sp.bulk_rate_per_sec : 2.5;
+        var b = sp.bulk_rate_per_sec != null ? sp.bulk_rate_per_sec : 2.8;
         var gi = h('input', { class: 'input ltr', type: 'number', step: '0.1', min: '0.5', max: '2.9', value: g });
         var bi = h('input', { class: 'input ltr', type: 'number', step: '0.1', min: '0.2', max: '2.8', value: b });
         function apply() {

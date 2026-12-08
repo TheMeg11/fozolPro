@@ -207,10 +207,16 @@ class ChallengeTests(unittest.TestCase):
             if uid<4: gate.wait(timeout=3)
             sent.append(uid)
             with guard: active-=1
-        _run_broadcast("test-10k",list(range(100)),sender)
+        with patch.object(admin.settings,"ADMIN_ID",12345), patch.object(admin.bale_api,"send_message") as notify_admin:
+            _run_broadcast("test-10k",list(range(100)),sender)
         self.assertEqual(len(sent),100)
         self.assertGreater(peak,1)
         self.assertLessEqual(peak,8)
+        notify_admin.assert_called_once()
+        report=notify_admin.call_args.args[1]
+        self.assertIn("test-10k",report)
+        self.assertIn("100",report)
+        self.assertIn("میانگین پردازش",report)
 
     def test_simultaneous_creation_is_atomic(self):
         def create_run(_):

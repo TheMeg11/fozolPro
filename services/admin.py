@@ -274,6 +274,7 @@ def _run_broadcast(job_id: str, ids: list[int], send) -> None:
     lock = threading.Lock()
     done_cnt = 0
     total = len(ids)
+    started_at = time.monotonic()
 
     def _send_one(uid: int) -> bool:
         try:
@@ -298,8 +299,25 @@ def _run_broadcast(job_id: str, ids: list[int], send) -> None:
             # بدون مکث اضافی در loop؛ گیت مرکزی نرخ و 429 را کنترل می‌کند.
     except Exception:
         log.exception("broadcast %s crashed", job_id)
+    finished_at = time.monotonic()
+    elapsed = max(0.0, finished_at - started_at)
     db.execute("UPDATE broadcast_jobs SET status='done', sent=?, failed=?, finished_at=? WHERE id=?", (sent, failed, iso(), job_id))
-    log.info("broadcast %s done: sent=%s failed=%s", job_id, sent, failed)
+    log.info("broadcast %s done: sent=%s failed=%s elapsed=%.1fs", job_id, sent, failed, elapsed)
+    if settings.ADMIN_ID:
+        rate = (sent + failed) / elapsed if elapsed > 0 else 0.0
+        report = (
+            f"📋 گزارش پخش همگانی\n"
+            f"شناسه: {job_id}\n"
+            f"👥 گیرنده‌ها: {total}\n"
+            f"✅ موفق: {sent}\n"
+            f"⚠️ ناموفق: {failed}\n"
+            f"⏱ زمان: {elapsed:.1f} ثانیه\n"
+            f"⚡ میانگین پردازش: {rate:.2f} پیام/ثانیه"
+        )
+        try:
+            bale_api.send_message(settings.ADMIN_ID, report, level=bot_sender.NORMAL)
+        except Exception:
+            log.exception("could not send broadcast completion report to superadmin for %s", job_id)
 
 
 # ---------------- v5.5: سرعت ارسال قابل تنظیم از پنل ادمین ----------------
