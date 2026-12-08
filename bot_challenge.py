@@ -10,6 +10,7 @@ import io
 import logging
 import threading
 import time
+import uuid
 
 import jdatetime
 
@@ -87,7 +88,9 @@ def _broadcast_to_all_users(text, markup=None, challenge_id=None, statuses=("sch
                 failed+=1
                 if did is not None: challenge_ops.delivery_result(did,False,str(e))
     elapsed=max(0.0,time.monotonic()-started_at)
-    if challenge_id is not None and ADMIN_ID:
+    # Never notify the admin about a broadcast stopped by cancellation or phase change.
+    # Several workers may have been in flight before the state changed.
+    if challenge_id is not None and ADMIN_ID and allowed():
         report=(f"📨 گزارش تحویل پیام چالش\nنوع پیام: {delivery_kind}\nشناسه: {challenge_id}\n"
                 f"👥 کل: {total} | ✅ موفق: {sent} | ⚠️ ناموفق: {failed} | ⏭️ ناتمام: {skipped}\n"
                 f"⏱ زمان: {elapsed:.1f} ثانیه | میانگین: {(sent+failed)/elapsed if elapsed else 0:.2f} پیام/ثانیه")
@@ -347,11 +350,20 @@ def _challenge_registration_markup():
     except Exception: return None
 
 
-def _challenge_announce_worker(token: str, text: str) -> None:
+def _challenge_announce_worker(token: str, text: str, claim_id: str | None = None) -> None:
+    stop_heartbeat=threading.Event()
+    def keep_lease_alive():
+        while not stop_heartbeat.wait(30):
+            if not challenge.renew_announcement(token,claim_id): return
+    heartbeat=None
+    if claim_id:
+        heartbeat=threading.Thread(target=keep_lease_alive,name=f"challenge-announce-lease-{token[:8]}",daemon=True)
+        heartbeat.start()
     try:
         _broadcast_to_all_users(text,_challenge_registration_markup(),challenge_id=token,statuses=("scheduled",))
     finally:
-        challenge.complete_announcement(token)
+        stop_heartbeat.set()
+        challenge.complete_announcement(token,claim_id)
 
 
 def _challenge_tick():
@@ -364,7 +376,9 @@ def _challenge_tick():
             challenge_admin.challenge_alerts(token,state)
         except Exception:
             logger.exception("challenge admin alert check failed")
-    if status in ("scheduled","active") and state.get("challenge_announce_pending")=="1" and challenge.claim_announcement(token):
+    announcement_claim=uuid.uuid4().hex
+    if (status in ("scheduled","active") and state.get("challenge_announce_pending")=="1"
+            and challenge.claim_announcement(token,claim_id=announcement_claim)):
         from services import challenge_ops
         cfg=challenge_ops.config(token)
         custom=(state.get("challenge_announce_text","") or "").strip()
@@ -396,7 +410,7 @@ def _challenge_tick():
                 "✅ برای شرکت، از منوی ربات روی دکمهٔ «🏆 فضول‌گیر برتر» بزن و ثبت‌نامت را تکمیل کن.\n"
                 "📌 فقط کلیک‌های واجد شرایطِ پس از ثبت‌نام در امتیازت حساب می‌شوند.\n"
                 "🔥 تله‌ات را آماده کن؛ رقابت نزدیک است!")
-        threading.Thread(target=_challenge_announce_worker,args=(token,custom),daemon=True).start()
+        threading.Thread(target=_challenge_announce_worker,args=(token,custom,announcement_claim),daemon=True).start()
     if status=="scheduled":
         start=state.get("challenge_start_utc","")
         if start and now_s>=start:
