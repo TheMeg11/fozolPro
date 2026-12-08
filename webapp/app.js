@@ -3322,24 +3322,45 @@
           h('div', { class: 'li-icon ' + tone, style: 'width:52px;height:52px;border-radius:16px;margin:0 auto 10px;display:flex;align-items:center;justify-content:center' }, icon('target')),
           h('div', { class: 'bold', style: 'font-size:16px' }, 'وضعیت: ' + stFa),
           h('div', { class: 'small muted mt-4' }, c.status === 'active' || c.status === 'scheduled' ? rewardLine
-            : 'چالش جدید با «شروع چالش» ساخته می‌شود؛ شمارش از ساعت انتخاب‌شدهٔ فردا (تهران) آغاز و به‌صورت خودکار تسویه می‌شود.')));
-        if (c.status === 'scheduled' || c.status === 'active') {
-          var cd = h('div', { class: 'countdown', style: 'font-size:22px' }, '--:--:--');
-          w.appendChild(h('div', { class: 'card center mt-12' },
-            h('div', { class: 'muted small' }, c.status === 'scheduled' ? 'تا شروع شمارش' : 'تا پایان چالش'), cd,
-            c.start_at ? h('div', { class: 'small muted mt-8' }, 'شروع: ' + tehranDate(c.start_at) + ' • پایان: ' + tehranDate(c.end_at) + ' (تهران)') : null));
-          var tick = function () {
-            var s = c.remaining_sec != null ? Math.max(0, c.remaining_sec - Math.max(0, Math.floor((Date.now() - fetchedAt) / 1000))) : 0;
-            if (s <= 0 && !refreshTimer) {
-              refreshTimer = setTimeout(function () { Cache.del('admin:challenge'); ctx.reload(); }, 5000);
-            }
-            cd.textContent = faDigits([Math.floor(s / 3600), Math.floor(s % 3600 / 60), s % 60].map(function (x) { return (x < 10 ? '0' : '') + x; }).join(':'));
-          };
-          var fetchedAt = Date.now(), refreshTimer = null; tick();
-          var iv = setInterval(tick, 1000); ctx.onCleanup(function () { clearInterval(iv); clearTimeout(refreshTimer); });
-          w.appendChild(h('div', { class: 'btn-row mt-12' }, h('button', { class: 'btn btn-danger btn-block', onclick: function () { cancelCh(); } }, icon('x'), 'لغو فوری چالش')));
+            : 'چالش جدید با «شروع چالش» ساخته می‌شود؛ شمارش از تاریخ و ساعت انتخاب‌شدهٔ تهران آغاز می‌شود.')));
+        if(c.id&&c.config) w.appendChild(h('div',{class:'card info-rows mt-8'},
+          h('div',{class:'info-row'},h('span',null,'👥 ثبت‌نام قطعی'),h('b',null,fa(c.joined_count||0))),
+          h('div',{class:'info-row'},h('span',null,'🎯 حدنصاب آغاز'),h('b',null,Number(c.config.min_participants||0)?fa(c.config.min_participants):'بدون حداقل'))));
+        if(c.payments) w.appendChild(h('div',{class:'card info-rows mt-8'},
+          h('div',{class:'info-row'},h('span',null,'💳 پرداخت موفق'),h('b',null,fa(c.payments.paid||0))),
+          h('div',{class:'info-row'},h('span',null,'⏳ پرداخت در انتظار'),h('b',null,fa(c.payments.pending||0))),
+          h('div',{class:'info-row'},h('span',null,'⚠️ پرداخت ناموفق'),h('b',null,fa(c.payments.failed||0))),
+          h('div',{class:'info-row'},h('span',null,'📨 پیام ناموفق'),h('b',null,fa(c.deliveries&&c.deliveries.failed||0)))));
+        if (c.status === 'scheduled' || c.status === 'active' || c.status === 'paused') {
+          if(c.status==='paused') w.appendChild(h('div',{class:'card center mt-12'},'⏸️ چالش مکث است؛ زمان باقی‌مانده تا ادامه محفوظ می‌ماند.'));
+          else {
+            var cd = h('div', { class: 'countdown', style: 'font-size:22px' }, '--:--:--');
+            w.appendChild(h('div', { class: 'card center mt-12' },
+              h('div', { class: 'muted small' }, c.status === 'scheduled' ? 'تا شروع شمارش' : 'تا پایان چالش'), cd,
+              c.start_at ? h('div', { class: 'small muted mt-8' }, 'شروع: ' + tehranDate(c.start_at) + ' • پایان: ' + tehranDate(c.end_at) + ' (تهران)') : null));
+            var tick = function () {
+              var s = c.remaining_sec != null ? Math.max(0, c.remaining_sec - Math.max(0, Math.floor((Date.now() - fetchedAt) / 1000))) : 0;
+              if (s <= 0 && !refreshTimer) refreshTimer = setTimeout(function () { Cache.del('admin:challenge'); ctx.reload(); }, 5000);
+              cd.textContent = faDigits([Math.floor(s / 3600), Math.floor(s % 3600 / 60), s % 60].map(function (x) { return (x < 10 ? '0' : '') + x; }).join(':'));
+            };
+            var fetchedAt = Date.now(), refreshTimer = null; tick();
+            var iv = setInterval(tick, 1000); ctx.onCleanup(function () { clearInterval(iv); clearTimeout(refreshTimer); });
+          }
+          var actionButtons=[];
+          if(c.status==='scheduled') actionButtons.push(h('button',{class:'btn btn-secondary',onclick:function(){startSheet(true);}},icon('edit'),'ویرایش زمان'));
+          if(c.status==='active') actionButtons.push(h('button',{class:'btn btn-secondary',onclick:function(){runAction({action:'pause'});}},icon('clock'),'مکث'));
+          if(c.status==='paused') actionButtons.push(h('button',{class:'btn btn-primary',onclick:function(){runAction({action:'resume'});}},icon('check'),'ادامه'));
+          actionButtons.push(h('button',{class:'btn btn-danger',onclick:function(){cancelCh();}},icon('x'),'لغو چالش'));
+          w.appendChild(h('div',{class:'btn-row mt-12'},actionButtons));
         } else {
-          w.appendChild(h('div', { class: 'btn-row mt-12' }, h('button', { class: 'btn btn-primary btn-block', onclick: function () { startSheet(); } }, icon('plus'), 'شروع چالش')));
+          w.appendChild(h('div', { class: 'btn-row mt-12' }, h('button', { class: 'btn btn-primary btn-block', onclick: function () { startSheet(false); } }, icon('plus'), 'شروع چالش')));
+        }
+        if(c.id){
+          w.appendChild(h('div',{class:'btn-row mt-8'},
+            h('button',{class:'btn btn-secondary',onclick:showParticipants},'👥 شرکت‌کنندگان'),
+            h('button',{class:'btn btn-secondary',onclick:showHistory},'🗂️ آرشیو'),
+            h('button',{class:'btn btn-secondary',onclick:showAudit},'🧾 گزارش و خطاها'),
+            h('button',{class:'btn btn-secondary',onclick:function(){runAction({action:'retry_delivery',run_id:c.id});}},'📨 ارسال مجدد پیام‌های ناموفق')));
         }
         w.appendChild(SectionTitle(c.top && c.top.length ? 'جدول برترین‌ها (۱۰ نفر)' : 'جدول برترین‌ها'));
         if (c.top && c.top.length) {
@@ -3351,97 +3372,135 @@
         }
         w.appendChild(h('div', { class: 'alert mt-12' }, icon('info'), h('div', null, 'این بخش با منوی شیشه‌ای ربات هم‌گام است: اعلان شروع/پایان و تسویهٔ جوایز توسط خود ربات در بله انجام می‌شود.')));
         ctx.body.replaceChildren(w);
-        function startSheet() {
-          var hours = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 1, max: 168, value: '24' });
-          var startTime = h('input', { class: 'input', type: 'time', value: c.start_time || '00:00', step: 60, dir: 'ltr', required: true });
-          /* v5.4: روز شروع چالش — به‌صورت پیش‌فرض فردا؛ قابل تغییر به هر روز دلخواه */
-          function tomorrowISO() {
-            var d = new Date(); d.setDate(d.getDate() + 1);
-            return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        function runAction(body) {
+          body.run_id=body.run_id||c.id;
+          api('/admin/challenge',{method:'POST',body:body}).then(function(){Cache.del('admin:challenge');Cache.del('admin:stats');toast('عملیات چالش ثبت شد ✅','success');ctx.reload();},function(e){toast(errMsg(e),'error');});
+        }
+        function showParticipants(runId) {
+          var rid=runId||c.id;
+          api('/admin/challenge/participants?run_id='+encodeURIComponent(rid)+'&limit=500').then(function(result){
+            var items=(result&&result.items)||[];
+            if(!items.length){openSheet({title:'شرکت‌کنندگان',body:h('div',{class:'card'},'هنوز ثبت‌نامی ثبت نشده است.'),actions:[{text:'بستن',onClick:function(close){close();}}]});return;}
+            var rows=items.map(function(p){
+              var name=((p.first_name||'')+' '+(p.last_name||'')).trim()||String(p.user_id);
+              var paid=p.payment_status==='paid'?'پرداخت موفق':(p.status==='joined'?'رایگان/ثبت‌شده':p.status);
+              var info=h('div',{class:'card',style:'padding:12px'},h('div',{class:'bold'},name+' · '+fa(p.user_id)),
+                h('div',{class:'small muted'},'وضعیت: '+paid+' · هزینه: '+fa(p.amount_toman||p.fee_toman||0)+' تومان'),
+                p.payment_code?h('div',{class:'small'},'کد پیگیری: '+p.payment_code):null,
+                h('div',{class:'small muted'},'اصلاح امتیاز: '+fa(p.score_adjustment||0)+(p.excluded?' · حذف‌شده از رقابت':'')),
+                h('div',{class:'btn-row mt-8'},
+                  h('button',{class:'btn btn-secondary',onclick:function(){var d=typeof window!=='undefined'&&window.prompt?window.prompt('مقدار تغییر امتیاز (مثبت/منفی)'):null;if(d===null||d==='')return;var reason=window.prompt('دلیل ثبت‌شده در تاریخچه:');if(!reason)return;runAction({action:'adjust_score',run_id:rid,user_id:p.user_id,delta:parseInt(d,10)||0,reason:reason});}},'✏️ اصلاح امتیاز'),
+                  h('button',{class:'btn btn-danger',onclick:function(){var reason=window.prompt('دلیل حذف شرکت‌کننده:');if(reason)runAction({action:'exclude',run_id:rid,user_id:p.user_id,reason:reason});}},'🚫 حذف'),
+                  h('button',{class:'btn btn-secondary',onclick:function(){runAction({action:'retry_delivery',run_id:rid,user_id:p.user_id});}},'📨 تلاش مجدد پیام'),
+                  Number(p.cash_toman||0)>0 && p.cash_status!=='paid' ? h('button',{class:'btn btn-primary',onclick:function(){if(confirm('پس از انجام پرداخت واقعی، وضعیت را پرداخت‌شده ثبت می‌کنید؟'))runAction({action:'cash_paid',run_id:rid,user_id:p.user_id,note:'ثبت از پنل مینی‌اپ'});}},'💸 ثبت پرداخت جایزه'):Number(p.cash_toman||0)>0?h('span',{class:'chip gold'},'✅ پاکت تسویه شد'):null));
+              return info;
+            });
+            openSheet({title:'شرکت‌کنندگان ('+fa(result.total||items.length)+')',body:h('div',{class:'stack'},rows),actions:[{text:'بستن',onClick:function(close){close();}}]});
+          },function(e){toast(errMsg(e),'error');});
+        }
+        function showAudit() {
+          api('/admin/challenge/audit?run_id='+encodeURIComponent(c.id)+'&limit=200').then(function(rows){
+            var auditRows=(rows||[]).map(function(r){var details=typeof r.details==='string'?r.details:JSON.stringify(r.details||{});return h('div',{class:'card',style:'padding:10px'},h('div',{class:'bold'},(r.action||'')+' · '+fa(r.actor_id||0)),h('div',{class:'small muted'},r.created_at||''),h('div',{class:'small'},details));});
+            var payRows=(c.payment_attempts||[]).map(function(p){return h('div',{class:'info-row'},h('span',null,fa(p.user_id)+' · '+fa(p.amount_toman)+' تومان · '+p.status),h('span',{class:'small'},p.tracking_code||p.last_error||p.created_at));});
+            var fraud=c.fraud||{}, flags=(fraud.suspicious_clickers||[]).map(function(x){return h('div',{class:'info-row'},h('span',null,'کاربر '+fa(x.clicker_id)+' · '+fa(x.owners)+' مالک متفاوت'),h('span',{class:'small'},x.first_at+' — '+x.last_at));});
+            openSheet({title:'گزارش، پرداخت‌ها و تاریخچه',body:h('div',{class:'stack'},SectionTitle('کنترل ضدتقلب — برای بازبینی'),h('div',{class:'card small'},'تلاش تکراری: '+fa(fraud.repeat_attempts||0)+' (در امتیاز هر کاربر فقط یک‌بار شمرده می‌شود) · رویداد کاربران مسدود: '+fa(fraud.blocked_clicks||0)+' (از امتیاز حذف می‌شوند).'),flags.length?flags:h('div',{class:'card small'},'الگوی پرتعداد مشکوکی برای بازبینی خودکار علامت‌گذاری نشده است.'),SectionTitle('پرداخت‌ها (آخرین تلاش‌ها)'),payRows.length?payRows:h('div',{class:'card'},'تلاش پرداختی ثبت نشده است.'),SectionTitle('رویدادهای مدیریتی'),auditRows.length?auditRows:h('div',{class:'card'},'رویداد ثبت‌شده‌ای نیست.')),actions:[{text:'بستن',onClick:function(close){close();}}]});
+          },function(e){toast(errMsg(e),'error');});
+        }
+        function showHistory() {
+          api('/admin/challenge/history?limit=50').then(function(rows){
+            var cards=(rows||[]).map(function(item){var cfg=item.config||{},res=item.result||{};
+              return h('div',{class:'card',style:'padding:12px'},h('div',{class:'bold'},'🏆 '+(item.status||'—')+' · '+fa(cfg.hours||0)+' ساعت'),
+                h('div',{class:'small muted'},(cfg.start_day||'')+' '+(cfg.start_time||'')),
+                h('div',{class:'small'},'شرکت‌کنندگان: '+fa((res.winners||[]).length)+' برنده/ردیف نتیجه'),
+                h('button',{class:'btn btn-secondary mt-8',onclick:function(){showParticipants(item.challenge_id);}},'مشاهدهٔ افراد و جزئیات'));
+            });
+            openSheet({title:'آرشیو چالش‌ها',body:h('div',{class:'stack'},cards.length?cards:[h('div',{class:'card'},'هنوز دوره‌ای ثبت نشده است.')]),actions:[{text:'بستن',onClick:function(close){close();}}]});
+          },function(e){toast(errMsg(e),'error');});
+        }
+        function startSheet(editing) {
+          var cfg = c.config || {};
+          var hours = h('input', { class: 'input', type: 'number', min: 1, max: 168, value: String(editing ? (cfg.hours || c.hours || 24) : 24) });
+          var startTime = h('input', { class: 'input', type: 'time', value: editing ? (cfg.start_time || c.start_time || '00:00') : '00:00', step: 60, dir: 'ltr', required: true });
+          function tehranISO(addDays) {
+            var parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+            var y=Number(parts.find(function(x){return x.type==='year'}).value), m=Number(parts.find(function(x){return x.type==='month'}).value), d=Number(parts.find(function(x){return x.type==='day'}).value);
+            var date = new Date(Date.UTC(y,m-1,d+(addDays||0)));
+            return date.getUTCFullYear()+'-'+String(date.getUTCMonth()+1).padStart(2,'0')+'-'+String(date.getUTCDate()).padStart(2,'0');
           }
-          var startDay = h('input', { class: 'input', type: 'date', value: (c.start_day && c.start_day >= tomorrowISO() ? c.start_day : tomorrowISO()), min: new Date().toISOString().slice(0, 10), required: true });
-          var days = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 1, max: 365, value: '3' });
-          var amount = h('input', { class: 'input', type: 'number', inputMode: 'numeric', min: 0, step: 1000, placeholder: 'مثلاً ۵۰۰۰۰۰ — خالی = فقط نوع پاکت' });
-          var hChips = h('div', { class: 'chips' }, [24, 48, 72, 168].map(function (n) { return h('button', { class: 'chip', onclick: function () { hours.value = n; refreshAnnounce(); } }, fa(n) + ' ساعت'); }));
-          /* v4.6: مرحلهٔ ۲ — نوع جایزه: روزهای VIP یا پاکت نقدی (توزیع دستی ادمین پس از پایان چالش) */
-          var typeVal = 'vip';
-          var fVip = h('div', { class: 'field' }, h('label', null, 'جایزهٔ رتبهٔ اول (روز VIP)'), days,
-            h('div', { class: 'hint' }, h('span', null, 'رتبهٔ دوم ۶۰٪ و رتبهٔ سوم ۳۰٪ این مقدار — تسویهٔ خودکار ربات')));
-          var fEnv = h('div', { class: 'field', style: 'display:none' }, h('label', null, 'مبلغ پاکت رتبهٔ اول (تومان)'), amount,
-            h('div', { class: 'hint' }, h('span', null, 'پاکت دوم ۶۰٪ و سوم ۳۰٪ — پس از پایان چالش، خودت پاکت‌ها را بین برندگان توزیع می‌کنی')));
-          var segVip = h('button', { type: 'button', class: 'on', onclick: function () { setType('vip'); } }, icon('crown'), h('span', null, 'روزهای VIP'));
-          var segEnv = h('button', { type: 'button', onclick: function () { setType('envelope'); } }, icon('gift'), h('span', null, 'پاکت نقدی 🧧'));
-          function setType(t) {
-            typeVal = t;
-            segVip.classList.toggle('on', t === 'vip');
-            segEnv.classList.toggle('on', t === 'envelope');
-            fVip.style.display = t === 'vip' ? '' : 'none';
-            fEnv.style.display = t === 'envelope' ? '' : 'none';
-            refreshAnnounce();
+          var todayTehran = tehranISO(0), tomorrow = tehranISO(1);
+          var startDay = h('input', { class: 'input', type: 'date', value: editing ? (cfg.start_day || c.start_day || tomorrow) : tomorrow, min: todayTehran, required: true });
+          var fee = h('input', { class: 'input', type: 'number', min: 0, step: 1000, value: String(editing ? (cfg.entry_fee_toman || 0) : 0), placeholder: '۰ = ورود رایگان', disabled: !!editing });
+          var minParticipants=h('input',{class:'input',type:'number',min:0,max:100000,step:1,value:String(editing?(cfg.min_participants||0):0),disabled:!!(editing&&c.payments&&c.payments.paid>0)});
+          var eligibility = h('select', { class: 'input', disabled: !!editing },
+            h('option',{value:'all'},'همهٔ کاربران'), h('option',{value:'vip'},'فقط کاربران VIP'),
+            h('option',{value:'new'},'تازه‌واردهای بازهٔ انتخابی'), h('option',{value:'custom'},'فهرست شناسه‌های مشخص'));
+          eligibility.value = editing ? (cfg.eligibility || 'all') : 'all';
+          var newDays = h('input',{class:'input',type:'number',min:1,max:3650,value:String(cfg.new_user_days || 30),disabled:!!editing});
+          var ids = h('textarea',{class:'textarea',rows:3,placeholder:'شناسه‌ها را با فاصله یا ویرگول جدا کن',disabled:!!editing});
+          ids.value=(cfg.eligible_user_ids || []).join(', ');
+          var customField=h('div',{class:'field'},h('label',null,'شناسه‌های مجاز'),ids,h('div',{class:'hint'},'فقط شناسه‌های واردشده امکان ثبت‌نام دارند.'));
+          var newField=h('div',{class:'field'},h('label',null,'حداکثر سن حساب تازه‌وارد (روز)'),newDays);
+          function refreshEligibility(){newField.style.display=eligibility.value==='new'?'':'none';customField.style.display=eligibility.value==='custom'?'':'none';}
+          eligibility.addEventListener('change',refreshEligibility); refreshEligibility();
+          var prizeInputs={};
+          var prizeCards=[1,2,3].map(function(rank){
+            var defaults=(cfg.prizes||{})[String(rank)]||{};
+            var xp=h('input',{class:'input',type:'number',min:0,value:String(editing?(defaults.xp||0):0),disabled:!!editing});
+            var vipDays=h('input',{class:'input',type:'number',min:0,max:3650,value:String(editing?(defaults.vip_days||0):0),disabled:!!editing});
+            var cash=h('input',{class:'input',type:'number',min:0,step:1000,value:String(editing?(defaults.cash_toman||0):0),disabled:!!editing});
+            prizeInputs[rank]={xp:xp,vip_days:vipDays,cash_toman:cash};
+            [xp,vipDays,cash].forEach(function(el){el.addEventListener('input',refreshAnnounce);});
+            return h('div',{class:'card',style:'padding:12px'},h('div',{class:'bold'},({1:'🥇 رتبهٔ اول',2:'🥈 رتبهٔ دوم',3:'🥉 رتبهٔ سوم'})[rank]),
+              h('div',{class:'field'},h('label',null,'XP'),xp),h('div',{class:'field'},h('label',null,'روز VIP'),vipDays),h('div',{class:'field'},h('label',null,'پاکت نقدی (تومان)'),cash));
+          });
+          var rules=h('textarea',{class:'textarea',rows:4,placeholder:'قوانین تکمیلی؛ خالی = قوانین پیش‌فرض'}); rules.value=cfg.rules_text||'';
+          var announce=h('textarea',{class:'textarea',rows:9,style:'min-height:180px;font-size:12.5px;line-height:1.9'});
+          var announceDirty=false; announce.addEventListener('input',function(){announceDirty=true;});
+          var hChips=h('div',{class:'chips'},[24,48,72,168].map(function(n){return h('button',{class:'chip',onclick:function(){hours.value=n;refreshAnnounce();}},fa(n)+' ساعت');}));
+          function defaultAnnounce(){
+            var lines=[]; [1,2,3].forEach(function(r){var p=prizeInputs[r], parts=[]; if(parseInt(p.xp.value,10)>0)parts.push(fa(parseInt(p.xp.value,10))+' XP'); if(parseInt(p.vip_days.value,10)>0)parts.push(fa(parseInt(p.vip_days.value,10))+' روز VIP'); if(parseInt(p.cash_toman.value,10)>0)parts.push('پاکت '+fa(parseInt(p.cash_toman.value,10))+' تومان'); if(parts.length)lines.push(({1:'🥇',2:'🥈',3:'🥉'})[r]+' '+parts.join(' • '));});
+            var dayLabel=startDay.value===tomorrow?'فردا':faDigits(startDay.value||tomorrow);
+            var feeLabel=(parseInt(fee.value,10)||0)===0?'رایگان':fa(parseInt(fee.value,10))+' تومان';
+            var minValue=parseInt(minParticipants.value,10)||0; var minLabel=minValue?'حداقل '+fa(minValue)+' ثبت‌نام قطعی؛ وگرنه چالش لغو می‌شود':'بدون حداقل ثبت‌نام';
+            return '🏆 *چالش فضول‌گیر برتر آغاز می‌شود!* 🕵️‍♀️\n\n🎟️ هزینهٔ ورود: *'+feeLabel+'*\n👥 حدنصاب آغاز: *'+minLabel+'*\n⏳ مدت شمارش: *'+fa(parseInt(hours.value,10)||24)+' ساعت*\n🕛 شروع: '+dayLabel+' ساعت '+faDigits(startTime.value||'00:00')+' به وقت تهران\n\n🎁 *جوایز:*\n'+(lines.length?lines.join('\n'):'جوایز این دوره هنوز تنظیم نشده است.')+'\n\n✅ برای شرکت، از منوی ربات ثبت‌نام کن؛ ورود پولی فقط پس از تأیید پرداخت قطعی می‌شود.\n📊 فقط کلیک‌های جدید و یکتای واجد شرایط پس از ثبت‌نام حساب می‌شوند.\n🔥 تله‌ات را آماده کن و برای صدر جدول بجنگ!';
           }
-          /* v4.6: مرحلهٔ ۳ — متن اعلان شروع: پیش‌فرضِ هوشمند با مقادیر فرم؛ قابل ویرایش کامل */
-          var announce = h('textarea', { class: 'textarea', rows: 9, style: 'min-height:180px;font-size:12.5px;line-height:1.9' });
-          var announceDirty = false;
-          announce.addEventListener('input', function () { announceDirty = true; });
-          function defaultAnnounce() {
-            var hh = parseInt(hours.value, 10) || 24, block;
-            if (typeVal === 'envelope') {
-              var a = parseInt(amount.value, 10) || 0;
-              block = a > 0
-                ? ' 🥇 پاکت ' + fa(a) + ' تومان\n 🥈 پاکت ' + fa(Math.floor(a * 0.6)) + ' تومان\n 🥉 پاکت ' + fa(Math.floor(a * 0.3)) + ' تومان'
-                : ' 🥇 پاکت نقدی\n 🥈 پاکت نقدی\n 🥉 پاکت نقدی';
-            } else {
-              var dd = parseInt(days.value, 10) || 3;
-              block = ' 🥇 ' + fa(dd) + ' روز VIP\n 🥈 ' + fa(Math.max(1, Math.floor(dd * 0.6))) + ' روز VIP\n 🥉 ' + fa(Math.max(1, Math.floor(dd * 0.3))) + ' روز VIP';
-            }
-            var dayLabel = (startDay.value && startDay.value !== tomorrowISO()) ? faDigits(startDay.value) : 'فردا';
-            return '🏆 *چالش «فضول‌گیر برتر» اعلام شد!*\n\n🎁 *پاداش ها:*\n' + block + '\n\n⏰ مدت چالش: *' + fa(hh) + ' ساعت* شمارش رسمی\n🕛 شروع شمارش: ' + dayLabel + ' ساعت ' + faDigits(startTime.value || '00:00') + ' به وقت تهران\n\n⚙️ *قانون ساده:* هر فضول جدید (کسی که اولین‌بار وارد ربات می‌شه) که روی لینک تلهٔ تو کلیک کنه، یک امتیاز برای تو ثبت می‌شه. هرکی در پایان بیشترین فضول جدید رو گرفته باشه، برنده‌ست!\n\n💡 از همین حالا تله‌ات رو آماده کن و لینکت رو همه‌جا پخش کن!\n⬇️ جزئیات و جدول رقبا رو از دکمهٔ «🏆 فضول‌گیر برتر» در منو دنبال کن.';
-          }
-          function refreshAnnounce() { if (!announceDirty) announce.value = defaultAnnounce(); }
-          hours.addEventListener('input', refreshAnnounce);
-          startTime.addEventListener('input', refreshAnnounce);
-          startDay.addEventListener('input', refreshAnnounce);
-          days.addEventListener('input', refreshAnnounce);
-          amount.addEventListener('input', refreshAnnounce);
-          refreshAnnounce();
-          openSheet({
-            title: 'شروع چالش فضول‌گیر برتر',
-            body: h('div', { class: 'stack' },
-              h('div', { class: 'field' }, h('label', null, '۱) مدت شمارش (ساعت)'), hChips, hours),
-              h('div', { class: 'field' }, h('label', null, 'روز شروع شمارش (به وقت تهران)'), startDay,
-                h('div', { class: 'hint' }, 'پیش‌فرض فردا؛ هر روز دلخواهی را می‌توانی انتخاب کنی')),
-              h('div', { class: 'field' }, h('label', null, 'ساعت شروع (به وقت تهران)'), startTime,
-                h('div', { class: 'hint' }, 'از ۰۰:۰۰ تا ۲۳:۵۹؛ مدت چالش از همین ساعت محاسبه می‌شود')),
-              h('div', { class: 'field' }, h('label', null, '۲) نوع جایزه'), h('div', { class: 'seg' }, segVip, segEnv), fVip, fEnv),
-              h('div', { class: 'field' },
-                h('label', null, '۳) متن اعلان شروع (برای همهٔ کاربران — قابل ویرایش)'),
-                h('div', { style: 'margin:0 0 8px' }, h('button', { class: 'chip', onclick: function () { announceDirty = false; refreshAnnounce(); toast('متن پیش‌فرض بازگردانی شد', 'success'); } }, '↺ بازگردانی پیش‌فرض')),
-                announce,
-                h('div', { class: 'hint' }, h('span', null, 'همین متن عیناً و بلافاصله برای همهٔ کاربران ارسال می‌شود'))),
-              h('div', { class: 'small muted' }, 'اعلان شروع بلافاصله برای همه ارسال می‌شود؛ شمارش از روز و ساعت انتخاب‌شده به وقت تهران آغاز و در پایان، خودکار تسویه می‌شود.')),
-            actions: [{ text: 'شروع چالش', icon: 'target', onClick: function (close, btn) {
-              if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(startTime.value)) { toast('ساعت شروع معتبر انتخاب کنید', 'error'); return; }
-              if (!startDay.value) { toast('روز شروع را انتخاب کنید', 'error'); return; }
-              if (startDay.value < new Date().toISOString().slice(0, 10)) { toast('روز شروع نمی‌تواند در گذشته باشد', 'error'); return; }
-              withLoading(btn, api('/admin/challenge', { method: 'POST', body: {
-                action: 'start',
-                start_time: startTime.value,
-                start_day: startDay.value,
-                hours: parseInt(hours.value, 10),
-                reward_days: parseInt(days.value, 10),
-                reward_type: typeVal,
-                reward_amount: parseInt(amount.value, 10) || 0,
-                announce_text: (announce.value || '').trim()
-              } })).then(function () {
-                close(); Cache.del('admin:challenge'); Cache.del('admin:stats'); toast('چالش زمان‌بندی شد ✅', 'success'); ctx.reload();
-              }, function (e) { toast(errMsg(e), 'error'); });
-            } }]
+          function refreshAnnounce(){if(!announceDirty)announce.value=defaultAnnounce();}
+          [hours,startTime,startDay,fee,minParticipants].forEach(function(el){el.addEventListener('input',refreshAnnounce);}); refreshAnnounce();
+          openSheet({title:editing?'ویرایش چالش زمان‌بندی‌شده':'ساخت چالش فضول‌گیر برتر',
+            body:h('div',{class:'stack'},
+              h('div',{class:'field'},h('label',null,'مدت رقابت (ساعت)'),hChips,hours),
+              h('div',{class:'field'},h('label',null,'روز شروع (تقویم تهران)'),startDay),
+              h('div',{class:'field'},h('label',null,'ساعت شروع (تهران)'),startTime),
+              h('div',{class:'field'},h('label',null,'هزینهٔ ورود به تومان؛ صفر = رایگان'),fee),
+              h('div',{class:'field'},h('label',null,'حداقل ثبت‌نام قطعی برای آغاز (۰ = بدون حدنصاب)'),minParticipants,h('div',{class:'hint'},'ثبت‌نام‌های پرداخت‌نشده شمرده نمی‌شوند؛ اگر حدنصاب در زمان شروع تکمیل نباشد، چالش لغو می‌شود.')),
+              h('div',{class:'field'},h('label',null,'گروه مجاز'),eligibility),newField,customField,
+              h('div',{class:'field'},h('label',null,'جوایز مستقل هر رتبه — می‌توان هر سه نوع را ترکیب کرد'),prizeCards),
+              h('div',{class:'field'},h('label',null,'قوانین تکمیلی'),rules),
+              h('div',{class:'field'},h('label',null,'اعلان شروع (قابل ویرایش)'),announce),
+              h('div',{class:'alert warn'},icon('info'),h('div',null,'تساوی: جایزهٔ همان رتبه بین افراد مساوی تقسیم می‌شود؛ رتبه‌های بعدی جایزهٔ کامل خود را می‌گیرند. پس از اولین پرداخت موفق، تنظیمات مالی و شرایط ورود قفل می‌شود.'))),
+            actions:[{text:editing?'ذخیرهٔ ویرایش':'زمان‌بندی چالش',icon:'target',onClick:function(close,btn){
+              if(!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(startTime.value)){toast('ساعت شروع معتبر انتخاب کنید','error');return;}
+              if(!startDay.value||startDay.value<todayTehran){toast('روز شروع نمی‌تواند در گذشته باشد (وقت تهران)','error');return;}
+              var prizeData={}; [1,2,3].forEach(function(r){var p=prizeInputs[r];prizeData[String(r)]={xp:parseInt(p.xp.value,10)||0,vip_days:parseInt(p.vip_days.value,10)||0,cash_toman:parseInt(p.cash_toman.value,10)||0};});
+              var idList=(ids.value||'').split(/[\\s,،;]+/).map(function(x){return parseInt(x,10);}).filter(function(x){return Number.isInteger(x)&&x>0;});
+              var action=editing?'edit':'start';
+              var request={action:action,run_id:c.id,start_time:startTime.value,start_day:startDay.value,hours:parseInt(hours.value,10)||24,
+                entry_fee_toman:parseInt(fee.value,10)||0,min_participants:parseInt(minParticipants.value,10)||0,eligibility:eligibility.value,new_user_days:parseInt(newDays.value,10)||30,eligible_user_ids:idList,
+                prizes:prizeData,rules_text:rules.value,announce_text:(announce.value||'').trim()};
+              if(editing){request.action='edit';}
+              withLoading(btn,api('/admin/challenge',{method:'POST',body:request})).then(function(){close();Cache.del('admin:challenge');Cache.del('admin:stats');toast(editing?'چالش ویرایش شد ✅':'چالش زمان‌بندی شد ✅','success');ctx.reload();},function(e){toast(errMsg(e),'error');});
+            }}]
           });
         }
         function cancelCh() {
-          confirmDialog({ title: 'لغو فوری چالش', text: 'چالش لغو می‌شود و جایزه‌ای پرداخت نمی‌شود. این کار قابل بازگشت نیست.', ok: 'لغو چالش', danger: true, icon: 'target' }).then(function (ok) {
-            if (ok) api('/admin/challenge', { method: 'POST', body: { action: 'cancel' } }).then(function () { Cache.del('admin:challenge'); Cache.del('admin:stats'); toast('چالش لغو شد', 'success'); ctx.reload(); }, function (e) { toast(errMsg(e), 'error'); });
-          });
+          var refundText=h('textarea',{class:'textarea',rows:5,placeholder:'متن پیام لغو و راهنمای پیگیری بازپرداخت را بنویس…'});
+          refundText.value='متأسفانه این دوره از چالش لغو شد؛ لطفاً کد پیگیری پرداخت خود را برای بازپرداخت دستی به پشتیبانی ارسال کنید.';
+          openSheet({title:'لغو چالش و اطلاع‌رسانی به پرداخت‌کنندگان',body:h('div',{class:'stack'},
+            h('div',{class:'alert warn'},icon('info'),h('div',null,'پیام فقط به پرداخت‌کنندگان موفق می‌رود. کد پیگیری، مبلغ و شناسهٔ پشتیبانی خودکار اضافه می‌شود؛ بازپرداخت خودکار انجام نمی‌شود.')),
+            h('div',{class:'field'},h('label',null,'متن پیام آماده‌شده توسط سوپرادمین'),refundText)),
+            actions:[{text:'✅ لغو و ارسال پیام',icon:'x',onClick:function(close,btn){
+              withLoading(btn,api('/admin/challenge',{method:'POST',body:{action:'cancel',run_id:c.id,refund_message:(refundText.value||'').trim()}})).then(function(){close();Cache.del('admin:challenge');Cache.del('admin:stats');toast('چالش لغو شد؛ پیام پیگیری برای پرداخت‌کنندگان ارسال می‌شود','success');ctx.reload();},function(e){toast(errMsg(e),'error');});
+            }}]});
         }
       }, Skel.cards);
     }

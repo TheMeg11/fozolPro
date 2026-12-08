@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import os
 import secrets
 import sqlite3
@@ -13,7 +14,7 @@ from datetime import timedelta
 
 import bot_sender
 import settings
-from services import avatars, bale_api, bot_settings, challenge, db, legacy_bridge, snoop, support, users, vip
+from services import avatars, bale_api, bot_settings, challenge, challenge_ops, db, legacy_bridge, snoop, support, users, vip
 from services.common import AppError, TEHRAN, display_name, iso, jalali, now, tehran_day_start
 
 log = logging.getLogger("admin")
@@ -261,14 +262,11 @@ def start_broadcast(text: str, target: str, sender=None) -> dict:
 
 
 def _run_broadcast(job_id: str, ids: list[int], send) -> None:
-    """اجرای پخش همگانی — v5.5: موازی (ThreadPoolExecutor).
+    """اجرای پخش مقیاس‌پذیر با ۸ worker و پنجرهٔ محدود futures.
 
-    قبلاً حلقه توالی با sleep(۰.۳۵) هر پیام، در ترکیب با گیت BULK ۱/ثانیه، سرعت
-    واقعی را به ~۰.۷۴ پیام/ثانیه می‌رساند (برای ۱۵۰۰۰ کاربر ~۵.۵ ساعت!). حالا:
-    - ارسال در ۴ نخ موازی انجام می‌شود تا گیت (که نرخ واقعی را تعیین می‌کند و
-      مدیریت ۴۲۹، توقف سراسری و سردکردن تطبیقی هم بر عهده دارد) همیشه به حداکثر
-      مجاز برسد — نخ‌های بیشتر فقط burst می‌سازند.
-    - هیچ مکث تک‌پیامي‌ای نیست — گیت مرکزی (با مدیریت ۴۲۹) کاملاً نرخ را تعیین می‌کند.
+    هم‌زمانی بیشتر، تأخیر رفت‌وبرگشت درخواست‌های Bale را بهتر پنهان می‌کند؛
+    نرخ واقعی همچنان فقط با گیت مرکزی، اولویت‌ها و کنترل ۴۲۹ تعیین می‌شود.
+    ارسال‌ها دسته‌های کوچک دارند تا برای ۱۰هزار کاربر صف نامحدود futures نسازیم.
     """
     from concurrent.futures import as_completed
 
@@ -285,22 +283,19 @@ def _run_broadcast(job_id: str, ids: list[int], send) -> None:
             return False
 
     try:
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"bc-{job_id}") as pool:
-            futures = [pool.submit(_send_one, uid) for uid in ids]
-            for f in as_completed(futures):
-                ok = f.result()
-                with lock:
-                    if ok:
-                        sent += 1
-                    else:
-                        failed += 1
-                    done_cnt += 1
-                    # بازپرداخت پیشرفت هر ۲۵ پیام — همان ثبات نسبی قبلی
-                    if done_cnt % 25 == 0 or done_cnt == total:
-                        db.execute("UPDATE broadcast_jobs SET sent=?, failed=? WHERE id=?", (sent, failed, job_id))
-            # نکته: کنترل نرخ کاملاً در گیت مرکزی bot_sender انجام می‌شود — هیچ مکث
-            # تک‌پیامي‌ای دیگر در این حلقه نیست (قبلاً ۰.۳۵ ثانیه بر هر پیام، علاوه بر
-            # گیت، سرعت را دو برابر کند می‌کرد).
+        workers=8; window=max(16,workers*4)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"bc-{job_id}") as pool:
+            for offset in range(0,total,window):
+                futures=[pool.submit(_send_one,uid) for uid in ids[offset:offset+window]]
+                for f in as_completed(futures):
+                    ok=f.result()
+                    with lock:
+                        if ok: sent+=1
+                        else: failed+=1
+                        done_cnt+=1
+                        if done_cnt%25==0 or done_cnt==total:
+                            db.execute("UPDATE broadcast_jobs SET sent=?, failed=? WHERE id=?",(sent,failed,job_id))
+            # بدون مکث اضافی در loop؛ گیت مرکزی نرخ و 429 را کنترل می‌کند.
     except Exception:
         log.exception("broadcast %s crashed", job_id)
     db.execute("UPDATE broadcast_jobs SET status='done', sent=?, failed=?, finished_at=? WHERE id=?", (sent, failed, iso(), job_id))
@@ -499,15 +494,24 @@ def challenge_view() -> dict:
     status = _chal_get("challenge_status")
     win = _chal_window()
     from datetime import datetime as _dt, timezone as _tz
-    out = {"status": status or "idle", "hours": _chal_get_int("challenge_hours", 24),
-           "reward_days": _chal_get_int("challenge_reward_days", 3), "top": [],
-           # v4.6: نوع جایزه (vip | envelope) + مبلغ پاکت + متن اعلان شروع ذخیره‌شده
-           "reward_type": (_chal_get("challenge_reward_type", "") or "vip").strip(),
-           "reward_amount": _chal_get_int("challenge_reward_amount", 0),
-           "announce_text": _chal_get("challenge_announce_text", ""),
-           "start_time": _chal_get("challenge_start_time", "00:00"),
-           # v5.4: روز شروع (ISO) — برای بازپرکردن فرم مینی‌اپ
-           "start_day": _chal_get("challenge_start_day", "")}
+    from services import challenge_ops
+    state = challenge.snapshot()
+    token = challenge.run_id(state)
+    cfg = challenge_ops.config(token) if token else {}
+    out = {"id": token, "status": status or "idle", "hours": _chal_get_int("challenge_hours", 24), "reward_days": _chal_get_int("challenge_reward_days", 3), "top": [],
+           "reward_type": (_chal_get("challenge_reward_type", "") or "vip").strip(), "reward_amount": _chal_get_int("challenge_reward_amount", 0),
+           "announce_text": _chal_get("challenge_announce_text", ""), "start_time": _chal_get("challenge_start_time", "00:00"),
+           "start_day": _chal_get("challenge_start_day", ""), "config": cfg}
+    if token:
+        out["participants"] = challenge_ops.participants(token, 100)["total"]
+        out["joined_count"] = challenge_ops.joined_count(token)
+        out["payments"] = {key:int(db.scalar("SELECT COUNT(*) FROM challenge_payments WHERE challenge_id=? AND status=?",(token,key),0)) for key in ("paid","pending","failed")}
+        out["payment_attempts"] = db.rows("SELECT user_id,amount_toman,status,tracking_code,created_at,paid_at,last_error FROM challenge_payments WHERE challenge_id=? ORDER BY id DESC LIMIT 100",(token,))
+        out["awards"] = challenge_ops.awards(token)
+        out["audit"] = challenge_ops.audit(token,50)
+        out["fraud"] = challenge_ops.fraud_report(token)
+        out["deliveries"] = {"failed": len(challenge_ops.deliveries(token, "failed", 1000)),
+                             "pending": len(challenge_ops.deliveries(token, "pending", 1000))}
     if win:
         out["start_utc"], out["end_utc"] = win
         try:
@@ -515,80 +519,216 @@ def challenge_view() -> dict:
             en = _dt.strptime(win[1], _CHAL_FMT).replace(tzinfo=_tz.utc)
             out["start_at"], out["end_at"] = st.isoformat(), en.isoformat()
             out["start_time"] = st.astimezone(TEHRAN).strftime("%H:%M")
-            if status == "scheduled":
-                out["remaining_sec"] = max(0, int((st - now()).total_seconds()))
-            elif status == "active":
-                out["remaining_sec"] = max(0, int((en - now()).total_seconds()))
+            target = st if status == "scheduled" else en
+            if status in ("scheduled", "active"):
+                out["remaining_sec"] = max(0, int((target - now()).total_seconds()))
         except ValueError:
             pass
-    if status in ("scheduled", "active") and win:
-        out["top"] = _challenge_standings(win[0], win[1], 10)
+    if token and status in ("scheduled", "active", "paused") and win:
+        out["top"] = [{"id": r["owner_id"], "name": display_name(r), "username": r.get("username"),
+                       "avatar": avatars.url_for(r["owner_id"]), "snoops": r["score"], "raw_snoops": r["snoops"]}
+                      for r in challenge_ops.leaderboard(token, 50) if int(r.get("score",0))>0][:10]
+    out["history"] = challenge_ops.history(20)
     return out
 
 
 def _challenge_standings(start_utc: str, end_utc: str, limit: int = 10) -> list[dict]:
-    """همان منطق ربات: فقط فضول‌های جدید (is_new_user=1)، هر کاربر جدید یک‌بار برای اولین صاحب تله."""
-    rs = db.rows(
-        "SELECT c.owner_id, u.first_name, u.last_name, u.username, "
-        "COUNT(DISTINCT c.clicker_id) AS snoops, MIN(c.clicked_at) AS first_at "
-        "FROM clicks c JOIN users u ON c.owner_id=u.user_id "
-        "WHERE c.is_new_user=1 AND c.clicked_at>=? AND c.clicked_at<? "
-        "AND (COALESCE(u.is_banned,0)=0) "
-        "GROUP BY c.owner_id ORDER BY snoops DESC, first_at ASC LIMIT ?",
-        (start_utc, end_utc, limit))
-    return [{"id": r["owner_id"], "name": display_name(r), "username": r.get("username"),
-             "avatar": avatars.url_for(r["owner_id"]), "snoops": r["snoops"]} for r in rs]
+    state = challenge.snapshot()
+    token = challenge.run_id(state)
+    if token:
+        return [{"id": r["owner_id"], "name": display_name(r), "username": r.get("username"), "avatar": avatars.url_for(r["owner_id"]), "snoops": r["score"]}
+                for r in challenge_ops.leaderboard(token, limit*5) if int(r.get("score",0))>0][:limit]
+    return []
 
 
-def challenge_start(hours: int, reward_days: int, reward_type: str = "vip",
+def challenge_start(hours: int, reward_days: int = 0, reward_type: str = "vip",
                     reward_amount: int = 0, announce_text: str = "", start_time: str = "00:00",
-                    start_day: str | None = None) -> dict:
-    """ساخت وضعیت «scheduled» با کلیدهای ربات — شمارش از روز/ساعت انتخابی به وقت تهران.
-    v4.6: جایزه یا «vip» (روز) است یا «envelope» (پاکت — توزیع دستی ادمین پس از پایان)؛
-    متن اعلان شروع هم قابل ویرایش است (خالی = متن پیش‌فرض ربات). اعلان بلافاصله توسط
-    حلقهٔ چالش ربات (حداکثر ۶۰ ثانیه بعد) برای همهٔ کاربران پخش می‌شود.
-    v5.4: start_day (اختیاری) — روز شروع به شکل ISO یا «۱» (= فردا، پیش‌فرض)."""
+                    start_day: str | None = None, entry_fee_toman: int = 0,
+                    eligibility: str = "all", new_user_days: int = 30,
+                    eligible_user_ids: list[int] | None = None,
+                    prizes: dict | None = None, rules_text: str = "", actor_id: int | None = None,
+                    min_participants: int = 0) -> dict:
     if not (1 <= int(hours) <= 168):
         raise AppError("VALIDATION_ERROR", "مدت چالش باید بین ۱ تا ۱۶۸ ساعت باشد.", 422)
-    rtype = "envelope" if str(reward_type or "").strip().lower() == "envelope" else "vip"
-    amount = 0
-    if rtype == "vip":
-        if not (1 <= int(reward_days) <= 365):
-            raise AppError("VALIDATION_ERROR", "جایزهٔ رتبهٔ اول باید بین ۱ تا ۳۶۵ روز باشد.", 422)
-    else:
-        amount = int(reward_amount or 0)
-        if not (0 <= amount <= 2_000_000_000):
-            raise AppError("VALIDATION_ERROR", "مبلغ پاکت نامعتبر است.", 422)
+    if not (0 <= int(entry_fee_toman) <= 2_000_000_000):
+        raise AppError("VALIDATION_ERROR", "هزینهٔ ورود باید صفر یا مبلغ معتبری به تومان باشد.", 422)
+    if not (0 <= int(min_participants) <= 100_000):
+        raise AppError("VALIDATION_ERROR", "حداقل شرکت‌کنندگان باید بین صفر تا ۱۰۰٬۰۰۰ باشد.", 422)
+    if eligibility not in ("all", "vip", "new", "custom"):
+        raise AppError("VALIDATION_ERROR", "گروه واجد شرایط معتبر نیست.", 422)
+    if not (1 <= int(new_user_days) <= 3650):
+        raise AppError("VALIDATION_ERROR", "بازهٔ تازه‌واردها باید بین ۱ تا ۳۶۵۰ روز باشد.", 422)
+    ids = sorted(set(int(x) for x in (eligible_user_ids or []) if int(x) > 0))
+    if eligibility == "custom" and not ids:
+        raise AppError("VALIDATION_ERROR", "برای گروه سفارشی حداقل یک شناسهٔ کاربری لازم است.", 422)
+    reward_map = {}
+    for rank in (1, 2, 3):
+        raw = (prizes or {}).get(str(rank), (prizes or {}).get(rank, {})) or {}
+        vals = {"xp": int(raw.get("xp", 0) or 0), "vip_days": int(raw.get("vip_days", 0) or 0),
+                "cash_toman": int(raw.get("cash_toman", 0) or 0)}
+        if any(v < 0 or v > 2_000_000_000 for v in vals.values()):
+            raise AppError("VALIDATION_ERROR", "مقادیر جایزهٔ هر رتبه باید غیرمنفی و در محدودهٔ مجاز باشند.", 422)
+        if vals["vip_days"] > 3650:
+            raise AppError("VALIDATION_ERROR", "حداکثر جایزهٔ VIP برای هر رتبه ۳۶۵۰ روز است.", 422)
+        reward_map[str(rank)] = vals
     announce = str(announce_text or "").strip()
-    if len(announce) > 3000:
-        raise AppError("VALIDATION_ERROR", "متن اعلان حداکثر ۳۰۰۰ کاراکتر است.", 422)
+    rules = str(rules_text or "").strip()
+    if len(announce) > 3000 or len(rules) > 3000:
+        raise AppError("VALIDATION_ERROR", "متن اعلان و قوانین هرکدام حداکثر ۳۰۰۰ نویسه هستند.", 422)
     status = _chal_get("challenge_status")
-    if status in ("scheduled", "active"):
+    if status in ("scheduled", "active", "paused"):
         raise AppError("BUSY", "یک چالش در جریان است؛ اول آن را لغو کنید.", 409)
     start_time = challenge.normalize_start_time(start_time)
-    # v5.4: روز شروع (خالی = فردا — رفتار قدیمی)
-    day_arg = None
-    if start_day not in (None, ""):
-        day_arg = challenge.normalize_start_day(start_day, now())
+    day_arg = challenge.normalize_start_day(start_day, now()) if start_day not in (None, "") else None
     start_s, end_s, start_teh, _ = challenge.window(now(), hours, start_time, start_day=day_arg)
-    challenge.schedule({
-        "challenge_start_utc": start_s, "challenge_end_utc": end_s,
-        "challenge_start_time": start_time, "challenge_hours": int(hours),
-        "challenge_start_day": day_arg or start_teh.date().isoformat(),
-        "challenge_reward_days": int(reward_days) if rtype == "vip" else 0,
-        "challenge_reward_type": rtype, "challenge_reward_amount": amount,
-        "challenge_announce_text": announce, "challenge_date": start_teh.date().isoformat(),
-        "challenge_announce_pending": "1",
-    })
-    log.info("challenge scheduled from miniapp admin: %s .. %s (%sh, reward %s)", start_s, end_s, hours,
-             ("%sd" % reward_days) if rtype == "vip" else ("envelope %s" % amount))
+    config = {"entry_fee_toman": int(entry_fee_toman), "min_participants": int(min_participants), "eligibility": eligibility, "new_user_days": int(new_user_days),
+              "eligible_user_ids": ids, "prizes": reward_map, "tie_rule": "split_each_rank", "rules_text": rules,
+              "announce_text": announce, "start_utc": start_s, "end_utc": end_s, "start_time": start_time,
+              "start_day": day_arg or start_teh.date().isoformat(), "hours": int(hours)}
+    challenge.schedule({"challenge_start_utc": start_s, "challenge_end_utc": end_s,
+        "challenge_start_time": start_time, "challenge_hours": int(hours), "challenge_start_day": config["start_day"],
+        "challenge_reward_days": int(reward_map["1"]["vip_days"]), "challenge_reward_type": "multi",
+        "challenge_reward_amount": int(reward_map["1"]["cash_toman"]), "challenge_announce_text": announce,
+        "challenge_announce_pending": "1", "challenge_date": start_teh.date().isoformat(),
+        "challenge_config_json": json.dumps(config, ensure_ascii=False)})
+    run_id=challenge.run_id(challenge.snapshot())
+    challenge_ops._audit(run_id,int(actor_id or settings.ADMIN_ID),"challenge_created",details={"entry_fee_toman":int(entry_fee_toman),"eligibility":eligibility,"prizes":reward_map})
+    log.info("challenge scheduled %s .. %s (%sh fee=%s)", start_s, end_s, hours, entry_fee_toman)
     return challenge_view()
 
 
-def challenge_cancel() -> dict:
+def _challenge_refund_followups(challenge_id: str, prepared_text: str = "") -> None:
+    """Send admin-approved, traceable manual-refund instructions only to confirmed payers."""
+    intro=(prepared_text or "متأسفانه این دوره از چالش لغو شد؛ هزینهٔ ورود شما برای بازپرداخت دستی پیگیری می‌شود.").strip()
+    for char in ("\\","*","_","[","]","`"):
+        intro=intro.replace(char,"\\"+char)
+    for payer in challenge_ops.refund_followup_targets(challenge_id):
+        code = payer.get("tracking_code") or "—"
+        text = ("⚠️ *اطلاعیهٔ لغو چالش فضول‌گیر برتر*\n\n"
+                f"{intro}\n\n"
+                f"🧾 کد پیگیری پرداخت: *{code}*\n"
+                f"💰 مبلغ پرداخت‌شده: *{int(payer.get('amount_toman') or 0):,} تومان*\n\n"
+                f"لطفاً همین کد را برای پیگیری بازپرداخت به پشتیبانی با شناسهٔ `{settings.ADMIN_ID}` ارسال کنید.\n"
+                "این پیام تأیید بازپرداخت نیست؛ بازپرداخت به‌صورت دستی پیگیری می‌شود.")
+        did=challenge_ops.register_delivery(challenge_id,int(payer["user_id"]),"refund-followup",text)
+        sent=challenge_ops.send_delivery(did)
+        challenge_ops.mark_refund_notice(challenge_id,int(payer["user_id"]),"contact_notified" if sent else "notice_failed")
+
+
+def challenge_cancel(actor_id: int | None = None, refund_message: str = "") -> dict:
+    state=challenge.snapshot(); token=challenge.run_id(state)
+    if not token:
+        return challenge_view()
     challenge.cancel()
-    log.info("challenge cancelled from miniapp admin")
+    try:
+        challenge_ops._audit(token, int(actor_id or settings.ADMIN_ID), "cancelled")
+        threading.Thread(target=_challenge_refund_followups,args=(token,refund_message),daemon=True).start()
+    except Exception as exc:
+        log.error("challenge refund notices could not be queued: %s",exc)
+    log.info("challenge cancelled by superadmin")
     return challenge_view()
+
+
+def _challenge_minimum_cancel_notices(run_id: str, participants: int, minimum: int, paid_message: str) -> None:
+    paid_ids={int(row["user_id"]) for row in challenge_ops.refund_followup_targets(run_id)}
+    free_text=(f"⚠️ چالش فضول‌گیر برتر لغو شد؛ حدنصاب {minimum} نفر بود اما {participants} ثبت‌نام قطعی انجام شد. "
+               "ممنون که آمادهٔ رقابت بودی؛ برای دورهٔ بعدی همراه ما باش. 🕵️🏆")
+    for row in db.rows("SELECT user_id FROM challenge_entries WHERE challenge_id=? AND status='joined' AND excluded=0",(run_id,)):
+        uid=int(row["user_id"])
+        if uid in paid_ids: continue
+        did=challenge_ops.register_delivery(run_id,uid,"minimum-cancel",free_text)
+        challenge_ops.send_delivery(did)
+    _challenge_refund_followups(run_id,paid_message)
+
+
+def challenge_auto_cancel_minimum(run_id: str, participants: int, minimum: int) -> None:
+    details={"participants":int(participants),"minimum":int(minimum),"reason":"minimum_not_met"}
+    challenge_ops._audit(run_id,0,"auto_cancel_minimum",details=details)
+    challenge_ops.save_result(run_id,details)
+    message=(f"حدنصاب شروع چالش تأمین نشد: {participants} نفر ثبت‌نام قطعی کردند، در حالی‌که حداقل لازم {minimum} نفر بود. "
+             "چالش لغو شد؛ لطفاً کد پیگیری پرداخت خود را برای پیگیری بازپرداخت دستی به پشتیبانی ارسال کنید.")
+    threading.Thread(target=_challenge_minimum_cancel_notices,args=(run_id,participants,minimum,message),daemon=True).start()
+    log.info("challenge %s auto-cancelled: minimum %s, actual %s",run_id,minimum,participants)
+
+
+def challenge_edit(run_id: str, start_time: str, start_day: str | None, hours: int | None,
+                   announce_text: str, rules_text: str, actor_id: int,
+                   min_participants: int | None = None) -> dict:
+    state=challenge.snapshot()
+    if challenge.run_id(state)!=run_id or state.get("challenge_status")!="scheduled":
+        raise AppError("CHALLENGE_LOCKED","فقط چالش زمان‌بندی‌شده قابل ویرایش است.",409)
+    cfg=challenge_ops.config(run_id)
+    if not cfg: raise AppError("NOT_FOUND","تنظیمات چالش پیدا نشد.",404)
+    if db.scalar("SELECT COUNT(*) FROM challenge_payments WHERE challenge_id=? AND status='paid'",(run_id,),0):
+        raise AppError("PAID_ENTRIES_LOCKED","پس از دریافت پرداخت، تغییرات چالش قفل می‌شود.",409)
+    hh=int(hours or cfg.get("hours",24))
+    if not 1<=hh<=168: raise AppError("VALIDATION_ERROR","مدت چالش باید ۱ تا ۱۶۸ ساعت باشد.",422)
+    minimum=int(cfg.get("min_participants",0) if min_participants is None else min_participants)
+    if not 0<=minimum<=100_000: raise AppError("VALIDATION_ERROR","حداقل شرکت‌کنندگان باید بین صفر تا ۱۰۰٬۰۰۰ باشد.",422)
+    tm=challenge.normalize_start_time(start_time or cfg.get("start_time","00:00"))
+    day=challenge.normalize_start_day(start_day or cfg.get("start_day"),now())
+    start_s,end_s,start_teh,_=challenge.window(now(),hh,tm,start_day=day)
+    announce=str(announce_text or cfg.get("announce_text","")).strip()
+    rules=str(rules_text or cfg.get("rules_text","")).strip()
+    cfg.update({"start_utc":start_s,"end_utc":end_s,"start_time":tm,"start_day":day,"hours":hh,
+                "min_participants":minimum,"announce_text":announce,"rules_text":rules})
+    challenge_ops.update_run_config(run_id,cfg,actor_id)
+    for key,value in (("challenge_start_utc",start_s),("challenge_end_utc",end_s),
+        ("challenge_start_time",tm),("challenge_start_day",day),("challenge_hours",hh),
+        ("challenge_announce_text",announce),("challenge_date",start_teh.date().isoformat())):
+        bot_settings.set_value(key,value)
+    bot_settings.set_value("challenge_announce_pending","1")
+    bot_settings.set_value("challenge_settlement_id","")
+    challenge_ops._audit(run_id,actor_id,"challenge_edited",details={"start_utc":start_s,"end_utc":end_s,"hours":hh})
+    return challenge_view()
+
+
+def challenge_pause(actor_id: int) -> dict:
+    token=challenge.run_id(challenge.snapshot())
+    if not token: raise AppError("NOT_FOUND","چالش فعالی نیست.",404)
+    return challenge_ops.pause_run(token,actor_id)
+
+
+def challenge_resume(actor_id: int) -> dict:
+    token=challenge.run_id(challenge.snapshot())
+    if not token: raise AppError("NOT_FOUND","چالش فعالی نیست.",404)
+    return challenge_ops.resume_run(token,actor_id)
+
+
+def challenge_participants(run_id: str, limit: int = 500, offset: int = 0) -> dict:
+    return challenge_ops.participants(run_id,limit,offset)
+
+
+def challenge_history(limit: int = 50) -> list[dict]:
+    return challenge_ops.history(limit)
+
+
+def challenge_audit(run_id: str, limit: int = 200) -> list[dict]:
+    return challenge_ops.audit(run_id,limit)
+
+
+def challenge_retry_delivery(run_id: str, user_id: int | None = None) -> dict:
+    return challenge_ops.retry_failed(run_id,user_id)
+
+
+def challenge_adjust_score(run_id: str, user_id: int, delta: int, reason: str, actor_id: int) -> dict:
+    return challenge_ops.adjust_score(run_id,user_id,delta,reason,actor_id)
+
+
+def challenge_exclude(run_id: str, user_id: int, reason: str, actor_id: int) -> dict:
+    challenge_ops.exclude_participant(run_id,user_id,reason,actor_id)
+    return {"excluded": True}
+
+
+def challenge_mark_cash_paid(run_id: str, user_id: int, actor_id: int, note: str = "") -> dict:
+    result=challenge_ops.record_cash_paid(run_id,user_id,actor_id,note)
+    row=db.row("SELECT cash_toman,rank,xp,vip_days FROM challenge_awards WHERE challenge_id=? AND user_id=?",(run_id,user_id)) or {}
+    msg=("🎉 *تبریک! جایزهٔ نقدی چالش فضول‌گیر برتر برای شما پرداخت شد.*\n\n"
+         f"🏅 رتبه: {row.get('rank','—')}\n💰 مبلغ: {int(row.get('cash_toman') or 0):,} تومان\n"
+         "از همراهی و رقابت هیجان‌انگیزت ممنونیم! 🕵️🏆")
+    did=challenge_ops.register_delivery(run_id,user_id,"cash-paid",msg)
+    challenge_ops.send_delivery(did)
+    return result
 
 
 # ---------------- v4.3: کانال‌های اجباری (جدول forced_channels ربات) ----------------

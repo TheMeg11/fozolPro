@@ -2199,11 +2199,9 @@ def _run_broadcast_async_impl(admin_chat_id, preview_msg, resume_state=None, mar
 
         return (result, uid)
 
-    # v5.5: سقف نخ‌های پخش ۲→۴ — با افزایش گیت BULK به ۲.۵/ثانیه، دو نخ به‌تنها
-    # برای نگه‌داشتن گیت در حداکثر کافی نبودند (هر نخ در انتظار توکن بود و گیت
-    # بی‌کار می‌ماند). گیت سراسری نرخ واقعی را تعیین می‌کند؛ نخ/صف بیشتر فقط
-    # burst و حافظه می‌سازد.
-    workers = min(BROADCAST_WORKERS, 4)
+    # برای APIهای کندتر Bale، هشت worker نرخ مجاز گیت را بهتر پُر نگه می‌دارند.
+    # پنجرهٔ futures محدود است و همهٔ ارسال‌ها همچنان از گیت سراسری/اولویت BULK عبور می‌کنند.
+    workers = max(1, min(int(BROADCAST_WORKERS), 8))
 
     def _submit_window(executor, pool, it, limit):
         while len(pool) < limit:
@@ -3109,7 +3107,7 @@ def main_menu(user_id=None):
         ch_status = db.get_setting("challenge_status", "") or ""
     except Exception:
         ch_status = ""
-    if ch_status in ("scheduled", "active"):
+    if ch_status in ("scheduled", "active", "paused"):
         m.add(types.InlineKeyboardButton("🏆 فضول‌گیر برتر", callback_data="challenge_info", style="primary"))
     if user_id == ADMIN_ID:
         m.add(types.InlineKeyboardButton("🔐 پنل ادمین", callback_data="admin_panel"))
@@ -5322,34 +5320,209 @@ def _text_handler_inner(message):
             return
 
         elif state[0] == 'admin_challenge_prize':
-            # v3.18: جایزهٔ نفر اول به روز VIP (۱ تا ۳۶۵) → نمایش خلاصه و درخواست تأیید
             clear_user_state(chat_id)
             hours_val, start_time, start_day = state[1]
             cleaned = text.strip()
-            for i, d in enumerate(PERSIAN_DIGITS):
-                cleaned = cleaned.replace(d, str(i))
-            if not cleaned.isdigit() or not (1 <= int(cleaned) <= 365):
-                bot.reply_to(message, "❌ عدد نامعتبر (۱ تا ۳۶۵ روز). دوباره بفرست:", reply_markup=cancel_markup())
-                set_user_state(chat_id, ('admin_challenge_prize', (hours_val, start_time, start_day)))
+            for i, d in enumerate(PERSIAN_DIGITS): cleaned = cleaned.replace(d, str(i))
+            if not cleaned.isdigit() or not (0 <= int(cleaned) <= 3650):
+                bot.reply_to(message, "❌ تعداد روز VIP باید صفر تا ۳۶۵۰ باشد. دوباره بفرست:", reply_markup=cancel_markup())
+                set_user_state(chat_id, ('admin_challenge_prize', (hours_val,start_time,start_day)))
                 return
-            prize_val = int(cleaned)
-            # پیش‌نمایش پنجرهٔ شمارش در روز و ساعت انتخاب‌شده به وقت تهران
+            prize_val=int(cleaned)
+            set_user_state(chat_id,('admin_challenge_fee',{"hours":hours_val,"start_time":start_time,"start_day":start_day,"vip1":prize_val}))
+            bot.reply_to(message,"🎟️ هزینهٔ ورود را به تومان بفرست. صفر یعنی ورود رایگان:",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_fee':
+            cfg=dict(state[1]); cleaned=text.strip()
+            for i,d in enumerate(PERSIAN_DIGITS): cleaned=cleaned.replace(d,str(i))
+            try: fee=int(cleaned)
+            except ValueError: fee=-1
+            if not 0<=fee<=2_000_000_000:
+                bot.reply_to(message,"❌ مبلغ معتبر به تومان بفرست؛ صفر یعنی رایگان.",reply_markup=cancel_markup()); return
+            cfg["entry_fee_toman"]=fee
+            set_user_state(chat_id,('admin_challenge_min_participants',cfg))
+            bot.reply_to(message,"👥 حداقل تعداد ثبت‌نام قطعی برای آغاز چالش را بفرست (۰ = بدون حدنصاب؛ پرداخت‌نشده‌ها شمرده نمی‌شوند):",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_min_participants':
+            cfg=dict(state[1]); cleaned=text.strip()
+            for i,d in enumerate(PERSIAN_DIGITS): cleaned=cleaned.replace(d,str(i))
+            try: minimum=int(cleaned)
+            except ValueError: minimum=-1
+            if not 0<=minimum<=100000:
+                bot.reply_to(message,"❌ حدنصاب باید عددی بین صفر تا ۱۰۰٬۰۰۰ باشد.",reply_markup=cancel_markup()); return
+            cfg["min_participants"]=minimum
+            set_user_state(chat_id,('admin_challenge_eligibility',cfg))
+            bot.reply_to(message,"👥 گروه مجاز را بفرست: «همه»، «VIP»، «تازه‌وارد» یا «شناسه‌ها».",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_eligibility':
+            cfg=dict(state[1]); raw=text.strip().lower()
+            if raw in ("همه","all"): cfg["eligibility"]="all"
+            elif raw in ("vip","فقط vip","وی‌آی‌پی","وی آی پی"): cfg["eligibility"]="vip"
+            elif raw in ("تازه‌وارد","تازه وارد","new"): cfg["eligibility"]="new"
+            elif raw in ("شناسه‌ها","شناسه ها","مشخص","custom"): cfg["eligibility"]="custom"
+            else:
+                bot.reply_to(message,"❌ یکی از گزینه‌های «همه»، «VIP»، «تازه‌وارد» یا «شناسه‌ها» را بفرست.",reply_markup=cancel_markup()); return
+            if cfg["eligibility"]=="new":
+                set_user_state(chat_id,('admin_challenge_new_days',cfg)); bot.reply_to(message,"🆕 بازهٔ تازه‌وارد را به روز وارد کن (پیش‌فرض ۳۰):",reply_markup=cancel_markup()); return
+            if cfg["eligibility"]=="custom":
+                set_user_state(chat_id,('admin_challenge_ids',cfg)); bot.reply_to(message,"🪪 شناسه‌های مجاز را با فاصله یا ویرگول جدا کن:",reply_markup=cancel_markup()); return
+            set_user_state(chat_id,('admin_challenge_rewards',cfg))
+            bot.reply_to(message,"🎁 جوایز رتبه‌های اول تا سوم را وارد کن؛ هر رتبه: XP,روزVIP,پاکت‌تومان و رتبه‌ها با ; جدا.\nنمونه: 1000,7,500000;600,4,300000;300,2,150000\nبرای حفظ فقط VIP از مرحلهٔ قبلی، بنویس: پیش‌فرض",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_new_days':
+            cfg=dict(state[1]); cleaned=text.strip()
+            for i,d in enumerate(PERSIAN_DIGITS): cleaned=cleaned.replace(d,str(i))
+            try: days=int(cleaned)
+            except ValueError: days=0
+            if not 1<=days<=3650:
+                bot.reply_to(message,"❌ تعداد روز باید ۱ تا ۳۶۵۰ باشد.",reply_markup=cancel_markup()); return
+            cfg["new_user_days"]=days; set_user_state(chat_id,('admin_challenge_rewards',cfg))
+            bot.reply_to(message,"🎁 جوایز رتبه‌های اول تا سوم را وارد کن؛ هر رتبه: XP,روزVIP,پاکت‌تومان و رتبه‌ها با ; جدا.\nنمونه: 1000,7,500000;600,4,300000;300,2,150000\nیا برای VIP متناسب با جایزهٔ مرحلهٔ قبل: پیش‌فرض",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_ids':
+            cfg=dict(state[1]); cleaned=text.strip()
+            for i,d in enumerate(PERSIAN_DIGITS): cleaned=cleaned.replace(d,str(i))
+            ids=[]
+            for part in re.split(r"[\s,،;]+",cleaned):
+                if part.isdigit() and int(part)>0: ids.append(int(part))
+            if not ids:
+                bot.reply_to(message,"❌ حداقل یک شناسهٔ عددی معتبر وارد کن.",reply_markup=cancel_markup()); return
+            cfg["eligible_user_ids"]=sorted(set(ids)); set_user_state(chat_id,('admin_challenge_rewards',cfg))
+            bot.reply_to(message,"🎁 جوایز رتبه‌های اول تا سوم را وارد کن؛ هر رتبه: XP,روزVIP,پاکت‌تومان و رتبه‌ها با ; جدا.\nنمونه: 1000,7,500000;600,4,300000;300,2,150000\nیا برای VIP متناسب با جایزهٔ مرحلهٔ قبل: پیش‌فرض",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_rewards':
+            cfg=dict(state[1]); raw=text.strip(); prizes={}
+            if raw.lower() in ("پیش‌فرض","default"):
+                d=int(cfg.get("vip1",0)); prizes={"1":{"xp":0,"vip_days":d,"cash_toman":0},"2":{"xp":0,"vip_days":d*60//100,"cash_toman":0},"3":{"xp":0,"vip_days":d*30//100,"cash_toman":0}}
+            else:
+                for i,d in enumerate(PERSIAN_DIGITS): raw=raw.replace(d,str(i))
+                groups=raw.split(";")
+                if len(groups)!=3:
+                    bot.reply_to(message,"❌ دقیقاً سه بخش با ; بفرست؛ برای نمونه به پیام قبل نگاه کن.",reply_markup=cancel_markup()); return
+                try:
+                    for rank,group in enumerate(groups,1):
+                        parts=[int(x.strip()) for x in re.split(r"[,،]",group)]
+                        if len(parts)!=3 or any(v<0 for v in parts): raise ValueError
+                        prizes[str(rank)]={"xp":parts[0],"vip_days":parts[1],"cash_toman":parts[2]}
+                except ValueError:
+                    bot.reply_to(message,"❌ هر رتبه باید سه عدد غیرمنفی داشته باشد: XP,روز VIP,تومان پاکت.",reply_markup=cancel_markup()); return
+            cfg["prizes"]=prizes; set_user_state(chat_id,('admin_challenge_rules',cfg))
+            bot.reply_to(message,"📜 قوانین تکمیلی را بفرست؛ برای قوانین پیش‌فرض یک خط تیره (-) بفرست.",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_rules':
+            cfg=dict(state[1]); cfg["rules_text"]="" if text.strip()=="-" else text.strip()[:3000]
+            set_user_state(chat_id,('admin_challenge_announce',cfg))
+            bot.reply_to(message,"📣 متن اعلان را بفرست؛ برای متن حرفه‌ای خودکار یک خط تیره (-) بفرست.",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_announce':
+            cfg=dict(state[1]); cfg["announce_text"]="" if text.strip()=="-" else text.strip()[:3000]
             try:
-                preview = _challenge_start_challenge_preview(hours_val, prize_val, start_time, start_day=start_day)
-            except AppError as exc:
-                bot.reply_to(message, str(exc), reply_markup=cancel_markup())
-                set_user_state(chat_id, ('admin_challenge_start_day', (hours_val, start_time)))
-                bot.reply_to(message, texts.ADMIN_CHALLENGE_ASK_START_DAY, reply_markup=cancel_markup())
-                return
-            set_user_state(chat_id, ('admin_challenge_confirm', (hours_val, prize_val, start_time, start_day)))
-            conf_markup = types.InlineKeyboardMarkup(row_width=1)
-            conf_markup.add(types.InlineKeyboardButton("✅ بله، شروع کن و به همه اطلاع بده", callback_data="admin_challenge_go", style="success"))
-            conf_markup.add(types.InlineKeyboardButton("❌ انصراف", callback_data="cancel_state", style="danger"))
-            bot.reply_to(message, texts.ADMIN_CHALLENGE_CONFIRM.format(
-                hours=to_persian_digits(hours_val),
-                **_challenge_prize_dict(prize_val),
-                count_start=preview[2],
-                end_time=preview[3]), reply_markup=conf_markup)
+                preview=_challenge_start_challenge_preview(cfg["hours"],cfg.get("vip1",0),cfg["start_time"],start_day=cfg["start_day"])
+            except Exception as exc:
+                bot.reply_to(message,str(exc),reply_markup=cancel_markup()); return
+            cfg["preview"]=preview
+            set_user_state(chat_id,('admin_challenge_confirm',cfg))
+            rows=[]
+            for rank,icon_ in ((1,"🥇"),(2,"🥈"),(3,"🥉")):
+                p=cfg["prizes"].get(str(rank),{}); pieces=[]
+                if p.get("xp"): pieces.append(f"{to_persian_digits(p['xp'])} XP")
+                if p.get("vip_days"): pieces.append(f"{to_persian_digits(p['vip_days'])} روز VIP")
+                if p.get("cash_toman"): pieces.append(f"پاکت {to_persian_int(p['cash_toman'])} تومان")
+                rows.append(icon_+" "+(" + ".join(pieces) if pieces else "بدون جایزه"))
+            conf_markup=types.InlineKeyboardMarkup(row_width=1)
+            conf_markup.add(types.InlineKeyboardButton("✅ تأیید و زمان‌بندی",callback_data="admin_challenge_go",style="success"))
+            conf_markup.add(types.InlineKeyboardButton("❌ انصراف",callback_data="cancel_state",style="danger"))
+            preview_text=("🧾 *پیش‌نمایش تنظیمات چالش*\n\n"
+                f"⏳ مدت: {to_persian_digits(cfg['hours'])} ساعت\n🕛 شروع: {preview[2]}\n"
+                f"🎟️ ورود: {to_persian_int(cfg['entry_fee_toman'])} تومان\n👥 حدنصاب آغاز: {to_persian_digits(cfg.get('min_participants',0))} نفر\nگروه: {cfg['eligibility']}\n"
+                "🎁 جوایز:\n"+"\n".join(rows)+"\n\n"
+                "⚖️ تساوی: جایزهٔ رتبهٔ هر گروه بین مساوی‌ها تقسیم می‌شود؛ رتبه‌های بعدی جایزهٔ کامل می‌گیرند.\n"
+                "برای ثبت، دکمهٔ تأیید را بزن.")
+            bot.reply_to(message,preview_text,reply_markup=conf_markup,parse_mode="Markdown"); return
+
+        elif state[0] == 'admin_challenge_cancel_message':
+            prepared="" if text.strip()=="-" else text.strip()[:2500]
+            set_user_state(chat_id,("admin_challenge_cancel_confirm",prepared))
+            confirm=types.InlineKeyboardMarkup(row_width=1)
+            confirm.add(types.InlineKeyboardButton("✅ لغو و ارسال فقط برای پرداخت‌کنندگان",callback_data="admin_challenge_cancel_send",style="danger"))
+            confirm.add(types.InlineKeyboardButton("↩️ انصراف",callback_data="admin_challenge_cancel_abort"))
+            body=("🧾 *پیش‌نمایش پیام لغو*\n\n"+(prepared or "متأسفانه این دوره از چالش لغو شد؛ هزینهٔ ورود شما برای بازپرداخت دستی پیگیری می‌شود.")+"\n\n"
+                  "سپس کد پیگیری، مبلغ و شناسهٔ پشتیبانی به هر پیام اضافه می‌شود. پیام فقط به پرداخت‌کنندگان موفق می‌رود؛ بازپرداخت خودکار نیست. ارسال شود؟")
+            bot.reply_to(message,body,reply_markup=confirm,parse_mode="Markdown"); return
+
+        elif state[0] == 'admin_challenge_manual_action':
+            data=dict(state[1]); kind=data.get("kind"); target=int(data.get("user_id"))
+            if kind=="score":
+                cleaned=text.strip()
+                for i,d in enumerate(PERSIAN_DIGITS): cleaned=cleaned.replace(d,str(i))
+                try: delta=int(cleaned)
+                except ValueError: delta=0
+                if not delta or abs(delta)>1_000_000:
+                    bot.reply_to(message,"❌ تغییر امتیاز باید عدد صحیحِ غیرصفر باشد؛ مثل ۳ یا -۲.",reply_markup=cancel_markup()); return
+                data["delta"]=delta; set_user_state(chat_id,("admin_challenge_score_reason",data))
+                bot.reply_to(message,"📝 دلیل اصلاح امتیاز را بفرست تا در تاریخچه ثبت شود:",reply_markup=cancel_markup()); return
+            try:
+                from services import admin as challenge_admin, challenge as challenge_service
+                token=challenge_service.run_id(challenge_service.snapshot())
+                challenge_admin.challenge_exclude(token,target,text.strip(),chat_id)
+                clear_user_state(chat_id); bot.reply_to(message,"🚫 شرکت‌کننده با ثبت دلیل از چالش کنار گذاشته شد.",reply_markup=_admin_back_panel())
+            except Exception as exc: bot.reply_to(message,str(exc),reply_markup=cancel_markup())
+            return
+
+        elif state[0] == 'admin_challenge_score_reason':
+            data=dict(state[1])
+            try:
+                from services import admin as challenge_admin, challenge as challenge_service
+                token=challenge_service.run_id(challenge_service.snapshot())
+                challenge_admin.challenge_adjust_score(token,int(data["user_id"]),int(data["delta"]),text.strip(),chat_id)
+                clear_user_state(chat_id); bot.reply_to(message,"✅ امتیاز با ثبت دلیل در تاریخچه اصلاح شد.",reply_markup=_admin_back_panel())
+            except Exception as exc: bot.reply_to(message,str(exc),reply_markup=cancel_markup())
+            return
+
+        elif state[0] == 'admin_challenge_edit_hours':
+            cleaned=text.strip()
+            for i,d in enumerate(PERSIAN_DIGITS): cleaned=cleaned.replace(d,str(i))
+            if not cleaned.isdigit() or not 1<=int(cleaned)<=168:
+                bot.reply_to(message,"❌ عدد باید بین ۱ تا ۱۶۸ ساعت باشد.",reply_markup=cancel_markup()); return
+            set_user_state(chat_id,("admin_challenge_edit_time",int(cleaned)))
+            bot.reply_to(message,"🕒 ساعت جدید شروع را به شکل HH:MM بفرست:",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_edit_time':
+            try:
+                from services.challenge import normalize_start_time
+                tm=normalize_start_time(text)
+            except Exception as exc: bot.reply_to(message,str(exc),reply_markup=cancel_markup()); return
+            set_user_state(chat_id,("admin_challenge_edit_day",(int(state[1]),tm)))
+            bot.reply_to(message,"📅 روز جدید شروع را بفرست (مثلاً ۱=فردا یا YYYY-MM-DD):",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_edit_day':
+            hours_val,tm=state[1]
+            try:
+                from services.challenge import normalize_start_day
+                day=normalize_start_day(text)
+            except Exception as exc: bot.reply_to(message,str(exc),reply_markup=cancel_markup()); return
+            set_user_state(chat_id,("admin_challenge_edit_announce",{"hours":hours_val,"time":tm,"day":day}))
+            bot.reply_to(message,"📣 متن اعلان تازه را بفرست؛ برای حفظ متن قبلی، یک خط تیره (-) بفرست:",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_edit_announce':
+            data=dict(state[1]); data["announce_input"]=text.strip()
+            set_user_state(chat_id,("admin_challenge_edit_minimum",data))
+            bot.reply_to(message,"👥 حدنصاب تازه را بفرست (۰=بدون حداقل؛ - برای حفظ مقدار فعلی):",reply_markup=cancel_markup()); return
+
+        elif state[0] == 'admin_challenge_edit_minimum':
+            data=state[1]
+            try:
+                from services import admin as challenge_admin, challenge as challenge_service, challenge_ops
+                token=challenge_service.run_id(challenge_service.snapshot()); cfg=challenge_ops.config(token)
+                raw=text.strip()
+                if raw=="-": minimum=int(cfg.get("min_participants",0) or 0)
+                else:
+                    for i,d in enumerate(PERSIAN_DIGITS): raw=raw.replace(d,str(i))
+                    minimum=int(raw)
+                announce=cfg.get("announce_text","") if data["announce_input"]=="-" else data["announce_input"]
+                challenge_admin.challenge_edit(token,data["time"],data["day"],data["hours"],announce,cfg.get("rules_text",""),chat_id,minimum)
+                clear_user_state(chat_id); bot.reply_to(message,"✅ زمان‌بندی، حدنصاب و اعلان چالش به‌روزرسانی شد.",reply_markup=_admin_back_panel())
+            except Exception as exc: bot.reply_to(message,str(exc),reply_markup=cancel_markup())
             return
 
         elif state[0] == 'admin_set_trial':
@@ -7608,29 +7781,34 @@ def _callback_handler_impl(call):
                 if user_id != ADMIN_ID:
                     bot.answer_callback_query(call.id, "⛔")
                     return
-                status = get_challenge_status()
-                if status in ("scheduled", "active"):
-                    status_fa = "زمان‌بندی‌شده (شمارش از ۰۰:۰۰ فردا)" if status == "scheduled" else "در جریان (شمارش فعال است)"
-                    win = _challenge_window()
-                    start_fa = _challenge_utc_to_tehran_str(win[0]) if win else to_persian_digits(db.get_setting("challenge_date", "") or "نامشخص")
-                    end_fa = _challenge_utc_to_tehran_str(win[1]) if win else "نامشخص"
-                    text = texts.ADMIN_CHALLENGE_MENU_ACTIVE.format(
-                        status=status_fa,
-                        count_start=start_fa,
-                        end_time=end_fa,
-                        remaining=("تا شروع شمارش: " if status == "scheduled" else "تا پایان شمارش: ") + _challenge_remaining_str(),
-                        **_challenge_prize_dict(db.get_setting_int("challenge_reward_days", 3)),
-                        top_preview=_challenge_standings_text(3, with_count=True))
-                    markup = types.InlineKeyboardMarkup(row_width=1)
-                    markup.add(types.InlineKeyboardButton("🏆 جدول برترین‌ها (۱۰ نفر)", callback_data="admin_challenge_top"))
-                    markup.add(types.InlineKeyboardButton("🔄 بروزرسانی", callback_data="admin_challenge_menu"))
-                    markup.add(types.InlineKeyboardButton("❌ لغو فوری چالش", callback_data="admin_challenge_cancel", style="danger"))
-                    markup.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="admin_cat_events"))
+                from services import challenge_ops, challenge as challenge_service
+                status=get_challenge_status(); state_now=challenge_service.snapshot(); run_token=challenge_service.run_id(state_now)
+                if status in ("scheduled","active","paused"):
+                    cfg=challenge_ops.config(run_token); win=_challenge_window()
+                    start_fa=_challenge_utc_to_tehran_str(win[0]) if win else "نامشخص"; end_fa=_challenge_utc_to_tehran_str(win[1]) if win else "نامشخص"
+                    count=challenge_ops.joined_count(run_token) if run_token else 0
+                    fee=int(cfg.get("entry_fee_toman",0) or 0)
+                    minimum=int(cfg.get("min_participants",0) or 0); minimum_text=to_persian_digits(minimum) if minimum else "بدون حداقل"
+                    phase={"scheduled":"⏳ زمان‌بندی‌شده","active":"🔥 در جریان","paused":"⏸️ مکث‌شده"}.get(status,status)
+                    text=(f"🛡️ *مدیریت چالش فضول‌گیر برتر*\n\n{phase}\n"
+                        f"🆔 دوره: `{(run_token or '')[:10]}`\n🕛 شروع: {start_fa}\n🏁 پایان: {end_fa}\n"
+                        f"⏱️ {_challenge_remaining_str()}\n🎟️ ورود: {to_persian_int(fee)} تومان\n👥 ثبت‌نام قطعی: {to_persian_digits(count)} / حدنصاب: {minimum_text}\n\n"
+                        f"📊 *جدول زنده:*\n{_challenge_standings_text(3,with_count=True)}")
+                    markup=types.InlineKeyboardMarkup(row_width=2)
+                    markup.add(types.InlineKeyboardButton("🏆 جدول برترین‌ها",callback_data="admin_challenge_top"),
+                               types.InlineKeyboardButton("👥 شرکت‌کنندگان/پرداخت",callback_data="admin_challenge_participants"))
+                    if status=="active": markup.add(types.InlineKeyboardButton("⏸️ مکث",callback_data="admin_challenge_pause"))
+                    elif status=="paused": markup.add(types.InlineKeyboardButton("▶️ ادامه",callback_data="admin_challenge_resume"))
+                    if status=="scheduled": markup.add(types.InlineKeyboardButton("✏️ ویرایش زمان/اعلان",callback_data="admin_challenge_edit"))
+                    markup.add(types.InlineKeyboardButton("📨 تلاش مجدد پیام‌های ناموفق",callback_data="admin_challenge_retry"))
+                    markup.add(types.InlineKeyboardButton("🗂️ آرشیو دوره‌ها",callback_data="admin_challenge_history"))
+                    markup.add(types.InlineKeyboardButton("❌ لغو چالش",callback_data="admin_challenge_cancel",style="danger"))
+                    markup.add(types.InlineKeyboardButton("🔄 بروزرسانی",callback_data="admin_challenge_menu"),types.InlineKeyboardButton("🔙 بازگشت",callback_data="admin_cat_events"))
                 else:
-                    text = texts.ADMIN_CHALLENGE_MENU_IDLE
-                    markup = types.InlineKeyboardMarkup(row_width=1)
-                    markup.add(types.InlineKeyboardButton("▶️ استارت چالش", callback_data="admin_challenge_start"))
-                    markup.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="admin_cat_events"))
+                    text=texts.ADMIN_CHALLENGE_MENU_IDLE
+                    markup=types.InlineKeyboardMarkup(row_width=2)
+                    markup.add(types.InlineKeyboardButton("▶️ ساخت چالش",callback_data="admin_challenge_start"),types.InlineKeyboardButton("🗂️ آرشیو دوره‌ها",callback_data="admin_challenge_history"))
+                    markup.add(types.InlineKeyboardButton("🔙 بازگشت",callback_data="admin_cat_events"))
                 try:
                     safe_edit_text(text, chat_id, call.message.message_id, reply_markup=markup)
                 except Exception:
@@ -7653,12 +7831,87 @@ def _callback_handler_impl(call):
                     bot.send_message(chat_id, text, reply_markup=markup)
                 bot.answer_callback_query(call.id)
                 return
+            if data in ("admin_challenge_pause","admin_challenge_resume","admin_challenge_retry"):
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                from services import admin as challenge_admin, challenge as challenge_service
+                try:
+                    if data=="admin_challenge_pause": result=challenge_admin.challenge_pause(user_id); notice="⏸️ چالش مکث شد؛ زمان باقیمانده حفظ می‌شود."
+                    elif data=="admin_challenge_resume": result=challenge_admin.challenge_resume(user_id); notice="▶️ چالش ادامه یافت."
+                    else:
+                        token=challenge_service.run_id(challenge_service.snapshot())
+                        result=challenge_admin.challenge_retry_delivery(token); notice=f"📨 ارسال مجدد انجام شد: {result['sent']} موفق، {result['failed']} ناموفق."
+                    bot.answer_callback_query(call.id,notice,show_alert=True)
+                except Exception as exc: bot.answer_callback_query(call.id,str(exc)[:180],show_alert=True)
+                try: bot.send_message(chat_id,notice,reply_markup=_admin_back_panel())
+                except Exception: pass
+                return
+            if data == "admin_challenge_participants":
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                from services import challenge_ops, challenge as challenge_service
+                token=challenge_service.run_id(challenge_service.snapshot())
+                listing=challenge_ops.participants(token,20) if token else {"items":[]}
+                markup=types.InlineKeyboardMarkup(row_width=2); lines=[]
+                for p in listing["items"]:
+                    uid=int(p["user_id"]); name=(f"{p.get('first_name') or ''} {p.get('last_name') or ''}".strip() or str(uid))
+                    pay="پرداخت شد" if p.get("payment_status")=="paid" else ("رایگان" if p.get("status")=="joined" else str(p.get("status")))
+                    lines.append(f"👤 {sanitize_name(name)} ({to_persian_digits(uid)}) — {pay} — امتیاز اصلاحی {to_persian_digits(p.get('score_adjustment') or 0)}"+(f" — کد {p.get('payment_code')}" if p.get('payment_code') else ""))
+                    markup.add(types.InlineKeyboardButton(f"✏️ امتیاز {uid}",callback_data=f"admin_challenge_adjust_{uid}"),types.InlineKeyboardButton(f"🚫 حذف {uid}",callback_data=f"admin_challenge_exclude_{uid}"))
+                    markup.add(types.InlineKeyboardButton(f"📨 تلاش مجدد پیام {uid}",callback_data=f"admin_challenge_retry_user_{uid}"))
+                    if int(p.get("cash_toman") or 0)>0 and p.get("cash_status")!="paid":
+                        markup.add(types.InlineKeyboardButton(f"💸 تسویهٔ پاکت {uid}",callback_data=f"admin_challenge_cash_{uid}"))
+                markup.add(types.InlineKeyboardButton("🔄 تازه‌سازی",callback_data="admin_challenge_participants"),types.InlineKeyboardButton("🔙 بازگشت",callback_data="admin_challenge_menu"))
+                text="👥 *شرکت‌کنندگان چالش*\n\n"+("\n".join(lines) if lines else "هنوز کسی ثبت‌نام نکرده است.")
+                bot.answer_callback_query(call.id); safe_edit_text(text,chat_id,call.message.message_id,reply_markup=markup,parse_mode="Markdown"); return
+            if data.startswith("admin_challenge_adjust_") or data.startswith("admin_challenge_exclude_"):
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                try: target_uid=int(data.rsplit("_",1)[1])
+                except ValueError: bot.answer_callback_query(call.id,"شناسه نامعتبر"); return
+                action="score" if data.startswith("admin_challenge_adjust_") else "exclude"
+                set_user_state(chat_id,("admin_challenge_manual_action",{"user_id":target_uid,"kind":action}))
+                bot.answer_callback_query(call.id)
+                prompt_text=("مقدار تغییر امتیاز را بفرست (مثبت/منفی؛ مثل ۳ یا -۲):" if action=="score" else "دلیل حذف این شرکت‌کننده از چالش را بنویس:")
+                bot.send_message(chat_id,prompt_text,reply_markup=cancel_markup()); return
+            if data.startswith("admin_challenge_retry_user_"):
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                target_uid=int(data.rsplit("_",1)[1])
+                from services import admin as challenge_admin, challenge as challenge_service
+                token=challenge_service.run_id(challenge_service.snapshot())
+                try: result=challenge_admin.challenge_retry_delivery(token,target_uid)
+                except Exception as exc: bot.answer_callback_query(call.id,str(exc)[:180],show_alert=True); return
+                bot.answer_callback_query(call.id,f"ارسال مجدد: {result['sent']} موفق، {result['failed']} ناموفق",show_alert=True); return
+            if data.startswith("admin_challenge_cash_"):
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                target_uid=int(data.rsplit("_",1)[1]); m=types.InlineKeyboardMarkup(row_width=1)
+                m.add(types.InlineKeyboardButton("✅ پرداخت انجام شد؛ ثبت کن",callback_data=f"admin_challenge_cashok_{target_uid}"))
+                m.add(types.InlineKeyboardButton("🔙 بازگشت",callback_data="admin_challenge_participants"))
+                bot.answer_callback_query(call.id); bot.send_message(chat_id,"⚠️ ابتدا مبلغ پاکت را واقعاً پرداخت کن؛ سپس ثبت نهایی را بزن.",reply_markup=m); return
+            if data.startswith("admin_challenge_cashok_"):
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                from services import admin as challenge_admin, challenge as challenge_service
+                target_uid=int(data.rsplit("_",1)[1]); token=challenge_service.run_id(challenge_service.snapshot())
+                try: challenge_admin.challenge_mark_cash_paid(token,target_uid,user_id,"ثبت پرداخت از پنل اینلاین")
+                except Exception as exc: bot.answer_callback_query(call.id,str(exc)[:180],show_alert=True); return
+                bot.answer_callback_query(call.id,"✅ پرداخت ثبت شد و پیام برنده ارسال شد.",show_alert=True); return
+            if data == "admin_challenge_history":
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                from services import challenge_ops
+                hist=challenge_ops.history(15); lines=[]
+                for hrow in hist:
+                    cfg=hrow.get("config",{}); res=hrow.get("result",{})
+                    lines.append(f"• {hrow.get('status')} — {to_persian_digits(cfg.get('hours',0))} ساعت — {to_persian_digits(len(res.get('winners',[])))} برنده")
+                bot.answer_callback_query(call.id)
+                safe_edit_text("🗂️ *آرشیو چالش‌ها*\n\n"+("\n".join(lines) if lines else "هنوز دوره‌ای ثبت نشده است."),chat_id,call.message.message_id,reply_markup=types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("🔙 بازگشت",callback_data="admin_challenge_menu")),parse_mode="Markdown"); return
+            if data == "admin_challenge_edit":
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                clear_user_state(chat_id); set_user_state(chat_id,("admin_challenge_edit_hours",None))
+                bot.answer_callback_query(call.id); bot.send_message(chat_id,"⏳ مدت جدید چالش را به ساعت بفرست (۱ تا ۱۶۸):",reply_markup=cancel_markup()); return
+
             if data == "admin_challenge_start":
                 if user_id != ADMIN_ID:
                     bot.answer_callback_query(call.id, "⛔")
                     return
                 status = get_challenge_status()
-                if status in ("scheduled", "active"):
+                if status in ("scheduled", "active", "paused"):
                     bot.answer_callback_query(call.id, "⚠️ یک چالش فعال وجود دارد — اول لغوش کن.", show_alert=True)
                     return
                 clear_user_state(chat_id)
@@ -7675,37 +7928,38 @@ def _callback_handler_impl(call):
                 if not st or st[0] != 'admin_challenge_confirm':
                     bot.answer_callback_query(call.id, "⏱️ زمان تأیید منقضی شد — دوباره استارت کن.", show_alert=True)
                     return
-                # v5.4: (ساعت، روز شروع) هم در state تأیید نگه داشته می‌شود
-                hours_val, prize_val, start_time, start_day = st[1]
-                if get_challenge_status() in ("scheduled", "active"):
-                    clear_user_state(chat_id)
-                    bot.answer_callback_query(call.id, "⚠️ چالش دیگری فعال است.", show_alert=True)
-                    return
+                cfg=st[1]
+                if isinstance(cfg,dict):
+                    hours_val=int(cfg["hours"]); prize_val=int(cfg.get("vip1",0)); start_time=cfg["start_time"]; start_day=cfg["start_day"]
+                else:
+                    hours_val,prize_val,start_time,start_day=cfg
+                if get_challenge_status() in ("scheduled","active","paused"):
+                    clear_user_state(chat_id); bot.answer_callback_query(call.id,"⚠️ چالش دیگری فعال است.",show_alert=True); return
                 clear_user_state(chat_id)
                 from services.common import AppError
                 try:
-                    _s, _e, count_start_fa, end_fa = _challenge_start_challenge(hours_val, prize_val, start_time,
-                                                                                 start_day=start_day)
+                    if isinstance(cfg,dict):
+                        from services import admin as admin_service
+                        created=admin_service.challenge_start(hours_val,prize_val,start_time=start_time,start_day=start_day,
+                            entry_fee_toman=cfg.get("entry_fee_toman",0),min_participants=cfg.get("min_participants",0),
+                            eligibility=cfg.get("eligibility","all"),new_user_days=cfg.get("new_user_days",30),eligible_user_ids=cfg.get("eligible_user_ids",[]),
+                            prizes=cfg.get("prizes",{}),rules_text=cfg.get("rules_text",""),announce_text=cfg.get("announce_text",""),actor_id=user_id)
+                        count_start_fa=_challenge_utc_to_tehran_str(created.get("start_utc","")); end_fa=_challenge_utc_to_tehran_str(created.get("end_utc",""))
+                    else:
+                        _s,_e,count_start_fa,end_fa=_challenge_start_challenge(hours_val,prize_val,start_time,start_day=start_day)
                 except AppError as exc:
-                    bot.answer_callback_query(call.id, str(exc), show_alert=True)
-                    return
-                # The same cancellable announcement path is used by both panels.
+                    bot.answer_callback_query(call.id,str(exc),show_alert=True); return
                 _challenge_tick()
-                bot.answer_callback_query(call.id, "✅ چالش شروع شد")
-                bot.send_message(chat_id,
-                    texts.ADMIN_CHALLENGE_STARTED.format(
-                        hours=to_persian_digits(hours_val),
-                        **_challenge_prize_dict(prize_val),
-                        count_start=count_start_fa,
-                        end_time=end_fa) + "\n\n📨 پیام اعلام در پس‌زمینه برای همهٔ کاربران ارسال می‌شود.",
-                    reply_markup=_admin_back_panel())
+                bot.answer_callback_query(call.id,"✅ چالش زمان‌بندی شد")
+                bot.send_message(chat_id,"🏆 چالش زمان‌بندی شد و اعلان‌ها در پس‌زمینه ارسال می‌شوند.\n"
+                    f"⏳ مدت: {to_persian_digits(hours_val)} ساعت\n🕛 شروع: {count_start_fa}\n🏁 پایان: {end_fa}",reply_markup=_admin_back_panel())
                 return
             if data == "admin_challenge_cancel":
                 if user_id != ADMIN_ID:
                     bot.answer_callback_query(call.id, "⛔")
                     return
                 status = get_challenge_status()
-                if status not in ("scheduled", "active"):
+                if status not in ("scheduled", "active", "paused"):
                     bot.answer_callback_query(call.id, "چالش فعالی وجود ندارد.")
                     return
                 confirm_markup = types.InlineKeyboardMarkup(row_width=1)
@@ -7721,11 +7975,22 @@ def _callback_handler_impl(call):
                 if user_id != ADMIN_ID:
                     bot.answer_callback_query(call.id, "⛔")
                     return
-                from services.challenge import cancel as cancel_challenge
-                cancel_challenge()
-                bot.answer_callback_query(call.id, "✅ لغو شد")
-                bot.send_message(chat_id, texts.ADMIN_CHALLENGE_CANCELLED, reply_markup=_admin_back_panel())
+                set_user_state(chat_id,("admin_challenge_cancel_message",None))
+                bot.answer_callback_query(call.id)
+                bot.send_message(chat_id,"✍️ متن پیام لغو را برای پرداخت‌کنندگان موفق آماده کن. شناسهٔ پشتیبانی و کد پیگیری به‌صورت خودکار اضافه می‌شود. برای متن پیشنهادی یک خط تیره (-) بفرست.",reply_markup=cancel_markup())
                 return
+            if data == "admin_challenge_cancel_send":
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                st=get_user_state(chat_id)
+                if not st or st[0]!="admin_challenge_cancel_confirm": bot.answer_callback_query(call.id,"پیش‌نمایش منقضی شده است.",show_alert=True); return
+                from services import admin as challenge_admin
+                try: challenge_admin.challenge_cancel(user_id,str(st[1] or ""))
+                except Exception as exc: bot.answer_callback_query(call.id,str(exc)[:180],show_alert=True); return
+                clear_user_state(chat_id); bot.answer_callback_query(call.id,"✅ لغو شد؛ پیام تأییدشده فقط برای پرداخت‌کنندگان موفق ارسال می‌شود.",show_alert=True)
+                bot.send_message(chat_id,"🏁 چالش لغو شد. پیام پیگیری بازپرداخت برای پرداخت‌کنندگان موفق ارسال می‌شود؛ بازپرداخت خودکار انجام نشده است.",reply_markup=_admin_back_panel()); return
+            if data == "admin_challenge_cancel_abort":
+                if user_id != ADMIN_ID: bot.answer_callback_query(call.id,"⛔"); return
+                clear_user_state(chat_id); bot.answer_callback_query(call.id,"لغو عملیات"); return
 
             # ----- v3.4: تنظیمات (هدیهٔ ورود، reveal، یادآورها، گزارش هفتگی) -----
             if data == "admin_set_trial":
@@ -7835,68 +8100,101 @@ def _callback_handler_impl(call):
                 bot.answer_callback_query(call.id)
                 return
 
-            # ----- v3.18: چالش فضول‌گیر برتر (کاربر) -----
-            if data == "challenge_info":
-                status = get_challenge_status()
-                reward_days = db.get_setting_int("challenge_reward_days", 3)
-                if status == "scheduled":
-                    text = texts.CHALLENGE_PENDING.format(
-                        count_start=_challenge_utc_to_tehran_str(db.get_setting("challenge_start_utc", "")),
-                        hours=_challenge_remaining_str(),
-                        **_challenge_prize_dict(reward_days))
-                elif status == "active":
-                    text = texts.CHALLENGE_LIVE_HEADER.format(
-                        remaining=_challenge_remaining_str(),
-                        **_challenge_prize_dict(reward_days),
-                        standings=_challenge_standings_text(),
-                        motivation=_challenge_motivation_text(user_id))
-                else:
-                    text = texts.CHALLENGE_NONE
-                markup = types.InlineKeyboardMarkup(row_width=2)
-                if status == "active":
-                    # v3.24.1: دو دکمه در یک ردیف — [نام کاربر][تعداد فضول‌ها]
-                    # دکمهٔ نام → جزئیات زندهٔ بازیکن | دکمهٔ امتیاز → نمایشی (غیرکلیک)
-                    win = _challenge_window()
-                    if win:
-                        _chal_icons = ['🥇', '🥈', '🥉']
-                        _top_rows = _challenge_cached(("top", win[0], win[1], 3),
-                                                      lambda: db.get_top_hunters_window(win[0], win[1], 3),
-                                                      ttl=_CHALLENGE_CACHE_TTL_BOARD)
-                        for _i, _r in enumerate(_top_rows):
-                            _name = sanitize_name(_r['first_name'] or 'بی‌نام')
-                            try:
-                                _r_vip = db.is_vip(_r['owner_id'])
-                            except Exception:
-                                _r_vip = False
-                            _icon = _chal_icons[_i] if _i < len(_chal_icons) else '•'
-                            _cnt = f"🪤 {to_persian_digits(_r['snoops'])}"
-                            markup.add(
-                                types.InlineKeyboardButton(
-                                    f"{_icon} {crown_name(_name, _r_vip)}",
-                                    callback_data=f"chal_glass_{_r['owner_id']}"),
-                                types.InlineKeyboardButton(_cnt, callback_data="chal_noop"))
-                if status in ("scheduled", "active"):
-                    # v3.24.2: چینش جدید — [بروزرسانی][تلهٔ من] در یک ردیف، [خانه] زیرش
-                    markup.add(
-                        types.InlineKeyboardButton("🔄 بروزرسانی", callback_data="challenge_info"),
-                        types.InlineKeyboardButton("🔍 تلهٔ من", callback_data="my_link_show"))
-                markup.add(types.InlineKeyboardButton("🏠 خانه", callback_data="main_menu"))
-                # v3.24.0: منوی فضول‌گیر برتر مثل «کارت طلایی» عکس‌دار شد.
-                # پیامِ عکس‌دار در بله قابل ادیت نیست → همیشه: حذف پیام قبلی ← ارسال عکس
-                # با caption و دکمه‌ها؛ اگر عکس مردود بود، متن ساده (فالبک مثل vip_info).
+            # ----- ثبت‌نام صریح در چالش فضول‌گیر برتر -----
+            if data == "challenge_join":
+                from services import challenge_ops, challenge as challenge_service
+                token=challenge_service.run_id(challenge_service.snapshot())
+                cfg=challenge_ops.config(token)
+                if not token or get_challenge_status() not in ("scheduled","active"):
+                    bot.answer_callback_query(call.id,"⏳ ثبت‌نام این چالش بسته است.",show_alert=True); return
+                ok_join,why=challenge_ops.eligible(user_id,token)
+                entry=challenge_ops.participant(token,user_id)
+                fee=int(cfg.get("entry_fee_toman",0) or 0)
+                min_required=int(cfg.get("min_participants",0) or 0); min_label=f"{to_persian_digits(min_required)} نفر" if min_required else "بدون حداقل"
+                prizes=cfg.get("prizes",{})
+                prize_lines=[]
+                for rank,icon in ((1,"🥇"),(2,"🥈"),(3,"🥉")):
+                    pr=prizes.get(str(rank),{}); bits=[]
+                    if pr.get("xp"): bits.append(f"{to_persian_digits(pr['xp'])} XP")
+                    if pr.get("vip_days"): bits.append(f"{to_persian_digits(pr['vip_days'])} روز VIP")
+                    if pr.get("cash_toman"): bits.append(f"پاکت {to_persian_int(pr['cash_toman'])} تومان")
+                    if bits: prize_lines.append(icon+" "+"، ".join(bits))
+                body=("🕵️ *ورود به چالش فضول‌گیر برتر* 🏆\n\n"
+                    f"⏳ مدت رقابت: *{to_persian_digits(cfg.get('hours',24))} ساعت*\n"
+                    f"🎟️ هزینهٔ ورود: *{'رایگان' if fee==0 else to_persian_int(fee)+' تومان'}*\n"
+                    f"👥 حداقل لازم برای آغاز: *{min_label}*\n"
+                    f"🎁 جوایز: {(' | '.join(prize_lines) if prize_lines else 'برای این دوره جایزه‌ای تنظیم نشده')}\n\n"
+                    f"📜 قوانین: {cfg.get('rules_text') or 'فقط کلیک‌های جدید و یکتای واجد شرایط پس از ثبت‌نام، در امتیاز شما محاسبه می‌شوند.'}\n\n"
+                    + ("✅ شما قبلاً ثبت‌نام کرده‌اید." if entry and entry['status']=='joined' else ("⛔ "+why if not ok_join else "با انتخاب «تأیید و ورود»، قوانین بالا را می‌پذیری.")))
+                m=types.InlineKeyboardMarkup(row_width=1)
+                if entry and entry['status']=='joined':
+                    m.add(types.InlineKeyboardButton("✅ ثبت‌نام شما قطعی است",callback_data="challenge_info"))
+                elif ok_join:
+                    m.add(types.InlineKeyboardButton("✅ تأیید و ورود به چالش",callback_data="challenge_join_confirm",style="success"))
+                m.add(types.InlineKeyboardButton("🔙 بازگشت",callback_data="challenge_info"))
+                bot.send_message(chat_id,body,reply_markup=m,parse_mode="Markdown")
+                bot.answer_callback_query(call.id); return
+
+            if data == "challenge_join_confirm":
+                from services import challenge_ops, challenge as challenge_service
+                from settings import TOMAN_TO_RIAL
+                token=challenge_service.run_id(challenge_service.snapshot()); invoice_payload=None
                 try:
-                    bot.delete_message(chat_id, call.message.message_id)
-                except Exception:
-                    pass
-                if CHALLENGE_PHOTO_ID:
-                    try:
-                        bot.send_photo(chat_id, CHALLENGE_PHOTO_ID, caption=text, reply_markup=markup)
-                    except Exception:
-                        bot.send_message(chat_id, text, reply_markup=markup)
-                else:
-                    bot.send_message(chat_id, text, reply_markup=markup)
-                bot.answer_callback_query(call.id)
+                    joined=challenge_ops.begin_join(user_id,token)
+                    if joined.get("joined"):
+                        bot.answer_callback_query(call.id,"✅ ثبت‌نام رایگان با موفقیت انجام شد.",show_alert=True)
+                        bot.send_message(chat_id,"🎉 *ثبت‌نامت در چالش قطعی شد!* 🏆\n\nحالا تله‌ات را منتشر کن؛ امتیازها فقط از زمان شروع رسمی محاسبه می‌شوند. 🔍",reply_markup=home_markup(),parse_mode="Markdown")
+                    else:
+                        if not PROVIDER_TOKEN:
+                            challenge_ops.fail_payment(joined["payload"],"payment provider not configured")
+                            raise ValueError("درگاه پرداخت بله برای این ربات تنظیم نشده است؛ لطفاً بعداً تلاش کن.")
+                        fee=int(joined["fee_toman"]); invoice_payload=joined["payload"]
+                        bot.send_invoice(chat_id=chat_id,title="🎟️ ورود به چالش فضول‌گیر",description="هزینهٔ ورود به رقابت فضول‌گیر برتر؛ پس از تأیید پرداخت، ثبت‌نام خودکار قطعی می‌شود.",
+                            invoice_payload=invoice_payload,provider_token=PROVIDER_TOKEN,currency="IRR",
+                            prices=[types.LabeledPrice(label="هزینهٔ ورود به چالش",amount=fee*TOMAN_TO_RIAL)],
+                            need_name=False,need_phone_number=False,need_email=False,is_flexible=False)
+                        bot.answer_callback_query(call.id,"🧾 فاکتور پرداخت ارسال شد.")
+                except Exception as exc:
+                    if invoice_payload:
+                        try: challenge_ops.fail_payment(invoice_payload,str(exc))
+                        except Exception: pass
+                    bot.answer_callback_query(call.id,str(exc)[:180],show_alert=True)
                 return
+
+            # ----- چالش فضول‌گیر برتر: وضعیت و رتبه‌بندی زنده -----
+            if data == "challenge_info":
+                from services import challenge_ops, challenge as challenge_service
+                state=challenge_service.snapshot(); token=challenge_service.run_id(state)
+                status=get_challenge_status(); cfg=challenge_ops.config(token) if token else {}
+                fee=int(cfg.get("entry_fee_toman",0) or 0)
+                if status in ("scheduled","active","paused"):
+                    phase=("⏳ زمان‌بندی‌شده" if status=="scheduled" else "⏸️ مکث‌شده" if status=="paused" else "🔥 در جریان")
+                    table=_challenge_standings_text(3)
+                    joined=challenge_ops.participant(token,user_id) if token else None
+                    text=("🏆 *چالش فضول‌گیر برتر* 🕵️‍♀️\n\n"
+                        f"{phase}\n"
+                        f"⏱️ زمان باقی‌مانده: {_challenge_remaining_str()}\n"
+                        f"🎟️ ورود: *{'رایگان' if fee==0 else to_persian_int(fee)+' تومان'}*\n"
+                        f"👥 وضعیت شما: {'✅ ثبت‌نام قطعی' if joined and joined['status']=='joined' else '📝 هنوز ثبت‌نام نکرده‌ای'}\n\n"
+                        f"📊 *برترین‌های زنده:*\n{table}\n\n"
+                        "📌 امتیاز فقط برای شرکت‌کنندگان تأییدشده و از کلیک‌های جدیدِ یکتا محاسبه می‌شود. موفق باشید! 🚀")
+                else:
+                    text="🏁 *این دوره از چالش به پایان رسیده است.*\n\nبرای دورهٔ بعدی آماده باش؛ تله‌ات را بساز و لینک را پخش کن! 🔍✨"
+                    joined=None
+                markup=types.InlineKeyboardMarkup(row_width=2)
+                if status in ("scheduled","active") and not (joined and joined["status"]=="joined"):
+                    markup.add(types.InlineKeyboardButton("📝 شرایط و ثبت‌نام",callback_data="challenge_join",style="primary"))
+                if status in ("scheduled","active","paused"):
+                    markup.add(types.InlineKeyboardButton("🔄 به‌روزرسانی",callback_data="challenge_info"),
+                               types.InlineKeyboardButton("🔍 تلهٔ من",callback_data="my_link_show"))
+                markup.add(types.InlineKeyboardButton("🏠 خانه",callback_data="main_menu"))
+                try: bot.delete_message(chat_id,call.message.message_id)
+                except Exception: pass
+                if CHALLENGE_PHOTO_ID:
+                    try: bot.send_photo(chat_id,CHALLENGE_PHOTO_ID,caption=text,reply_markup=markup,parse_mode="Markdown")
+                    except Exception: bot.send_message(chat_id,text,reply_markup=markup,parse_mode="Markdown")
+                else: bot.send_message(chat_id,text,reply_markup=markup,parse_mode="Markdown")
+                bot.answer_callback_query(call.id); return
             # ----- v3.24.1: دکمهٔ نمایشی امتیاز (تعداد فضول‌ها) — بدون اکشن -----
             if data == "chal_noop":
                 bot.answer_callback_query(call.id, "🪤 تعداد فضول‌های شکارشده در این چالش")
@@ -7915,8 +8213,15 @@ def _callback_handler_impl(call):
                     return
                 urow = db.get_user_basic(target_uid)
                 _g_name = sanitize_name((urow['first_name'] if urow and urow['first_name'] else 'بی‌نام'))
-                _g_score = db.get_challenge_score(target_uid, win[0], win[1])
-                _g_rank = db.get_challenge_rank(target_uid, win[0], win[1])
+                from services import challenge_ops, challenge as challenge_service
+                _token=challenge_service.run_id(challenge_service.snapshot())
+                _entry=challenge_ops.participant(_token,target_uid) if _token else None
+                if not _entry or _entry.get("status")!="joined" or _entry.get("excluded"):
+                    bot.answer_callback_query(call.id,"این کاربر شرکت‌کنندهٔ تأییدشده نیست.",show_alert=True); return
+                _rows=challenge_ops.leaderboard(_token,10000)
+                _mine=next(((i,r) for i,r in enumerate(_rows,1) if int(r["owner_id"])==target_uid),None)
+                _g_score=int(_mine[1]["score"]) if _mine else 0
+                _g_rank=_mine[0] if _mine else None
                 _g_icons = ['🥇', '🥈', '🥉', '🎖️']
                 _g_icon = _g_icons[_g_rank - 1] if isinstance(_g_rank, int) and 1 <= _g_rank <= 4 else "🎖️"
                 _g_rank_fa = to_persian_digits(_g_rank) if isinstance(_g_rank, int) else "بدون رتبه"
@@ -9953,8 +10258,13 @@ def pre_checkout(query):
     """رفع باگ: اعتبارسنجی payload قبل از تأیید پرداخت.
     بدون این اعتبارسنجی، کاربر می‌تواند با payload دستی پرداخت کند و VIP بگیرد."""
     try:
-        # v4.0 (fozol-pro): فاکتورهای مینی‌اپ (vip:...) را هندلر اختصاصی مینی‌اپ تأیید می‌کند
+        # فاکتورهای مینی‌اپ VIP در هندلر اختصاصی پردازش می‌شوند.
         if str(query.invoice_payload).startswith("vip:"):
+            return
+        if str(query.invoice_payload).startswith("challenge:"):
+            from services import challenge_ops
+            valid=challenge_ops.validate_checkout(query.invoice_payload,query.from_user.id,getattr(query,"total_amount",None))
+            bot.answer_pre_checkout_query(query.id,ok=valid,error_message=None if valid else "این فاکتور چالش معتبر یا فعال نیست؛ پرداخت انجام نشد.")
             return
         # v3.22: در نگهداری، پرداخت جدید غیرادمین بسته است (پول کسی برنمی‌گردد چون تأیید نمی‌شود)
         if maintenance_gate(query.from_user.id):
@@ -10048,6 +10358,39 @@ def successful_payment(message):
     payload = payment.invoice_payload
     # v4.0 (fozol-pro): پرداخت‌های مینی‌اپ (vip:...) توسط هندلر اختصاصی مینی‌اپ پردازش می‌شوند
     if payload.startswith("vip:"):
+        return
+    if payload.startswith("challenge:"):
+        from services import challenge_ops
+        from settings import TOMAN_TO_RIAL as __TOMAN_TO_RIAL__
+        try:
+            result=challenge_ops.payment_succeeded(payload,message.from_user.id,
+                getattr(payment,"provider_payment_charge_id",None),getattr(payment,"total_amount",None))
+            if result and result.get("paid"):
+                code=result["tracking_code"]
+                confirmation=("✅ *پرداخت با موفقیت تأیید شد و ثبت‌نامت قطعی شد!* 🏆\n\n"
+                    f"🧾 کد پیگیری: *{code}*\n"
+                    f"💰 مبلغ: *{to_persian_int(result['fee_toman'])} تومان*\n\n"
+                    "حالا تله‌ات را آماده کن و رقابت را دنبال کن! 🔍🔥")
+                delivery_id=challenge_ops.register_delivery(result["challenge_id"],message.from_user.id,"payment-confirmation",confirmation)
+                try:
+                    bot.send_message(message.chat.id,confirmation,reply_markup=home_markup())
+                    challenge_ops.delivery_result(delivery_id,True)
+                except Exception as delivery_error:
+                    challenge_ops.delivery_result(delivery_id,False,str(delivery_error)); raise
+            elif result and result.get("late_payment"):
+                code=result["tracking_code"]
+                bot.send_message(message.chat.id,
+                    "⚠️ پرداخت شما پس از بسته‌شدن ثبت‌نام تأیید شد؛ به همین دلیل وارد رقابت نشدید.\n\n"
+                    f"🧾 کد پیگیری پرداخت: *{code}*\n"
+                    f"💰 مبلغ: *{to_persian_int(payment.total_amount // max(1,__TOMAN_TO_RIAL__))} تومان*\n\n"
+                    f"برای پیگیری بازپرداخت، این کد را به پشتیبانی با شناسهٔ `{ADMIN_ID}` بفرستید.")
+            elif result and (result.get("amount_mismatch") or result.get("ineligible")):
+                code=result.get("tracking_code","—")
+                bot.send_message(message.chat.id,"⚠️ پرداخت ثبت شد اما شرایط ورود در زمان تأیید برقرار نبود یا مبلغ با فاکتور هم‌خوانی نداشت؛ به همین دلیل وارد رقابت نشدید.\n\n"
+                    f"🧾 کد پیگیری: *{code}*\nبرای پیگیری بازپرداخت دستی، این کد را به پشتیبانی با شناسهٔ `{ADMIN_ID}` بفرستید. بازپرداخت خودکار انجام نمی‌شود.")
+        except Exception as exc:
+            logger.error("challenge payment success handling failed: %s",exc)
+            bot.send_message(message.chat.id,"⚠️ پرداخت دریافت شد اما ثبت‌نام خودکار کامل نشد؛ لطفاً فوراً با پشتیبانی تماس بگیرید.")
         return
     try:
         parts = payload.split("_")

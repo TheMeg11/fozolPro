@@ -181,6 +181,22 @@ class ChallengeTests(unittest.TestCase):
         self.legacy_db.add_vip.assert_not_called()
         self.assertEqual(bot_settings.get("challenge_status"), "scheduled")
 
+    def test_admin_broadcast_uses_parallel_workers_for_10k_scale(self):
+        from services.admin import _run_broadcast
+        import threading
+        active=peak=0; sent=[]; guard=threading.Lock(); gate=threading.Barrier(4)
+        def sender(uid):
+            nonlocal active,peak
+            with guard:
+                active+=1; peak=max(peak,active)
+            if uid<4: gate.wait(timeout=3)
+            sent.append(uid)
+            with guard: active-=1
+        _run_broadcast("test-10k",list(range(100)),sender)
+        self.assertEqual(len(sent),100)
+        self.assertGreater(peak,1)
+        self.assertLessEqual(peak,8)
+
     def test_simultaneous_creation_is_atomic(self):
         def create_run(_):
             try:
@@ -204,14 +220,15 @@ class ChallengeTests(unittest.TestCase):
         self.tick(NOW)
         self.assertEqual(len(DeferredThread.jobs), 1)
         job = DeferredThread.jobs[0]
-        self.assertIn("21:30", job.args[0])
-        self.assertEqual(job.kwargs["challenge_id"], self.token())
-        self.assertEqual(bot_settings.get("challenge_announce_pending"), "0")
+        self.assertIn("21:30", job.args[1])
+        self.assertEqual(job.args[0], self.token())
+        self.assertEqual(bot_settings.get("challenge_announce_pending"), "1")
+        self.assertTrue(bot_settings.get("challenge_announce_claimed_at"))
 
     def test_custom_announcement_is_preserved(self):
         self.start(start_time="21:30", announce_text="متن دلخواه")
         self.tick(NOW)
-        self.assertEqual(DeferredThread.jobs[0].args[0], "متن دلخواه")
+        self.assertEqual(DeferredThread.jobs[0].args[1], "متن دلخواه")
 
     def test_deferred_announcement_stops_if_cancelled_before_worker_runs(self):
         self.start()
@@ -268,17 +285,19 @@ class ChallengeTests(unittest.TestCase):
         self.bot.send_message.assert_not_called()
 
     def test_settlement_happens_only_once(self):
-        self.activate()
-        self.legacy_db.get_top_hunters_window.return_value = [
-            {"owner_id": 11, "first_name": "A", "snoops": 10},
-            {"owner_id": 22, "first_name": "B", "snoops": 8},
-            {"owner_id": 33, "first_name": "C", "snoops": 6},
-        ]
-        bot._challenge_finish_and_settle(self.token())
-        self.assertEqual(self.legacy_db.add_vip.call_args_list,
-                         [unittest.mock.call(11, 7), unittest.mock.call(22, 4), unittest.mock.call(33, 2)])
-        self.assertEqual(bot._challenge_finish_and_settle(self.token()), "")
-        self.assertEqual(self.legacy_db.add_vip.call_count, 3)
+        self.start(prizes={"1":{"xp":0,"vip_days":7,"cash_toman":0},"2":{"xp":0,"vip_days":4,"cash_toman":0},"3":{"xp":0,"vip_days":2,"cash_toman":0}})
+        challenge.transition(self.token(),"scheduled","active")
+        token=self.token()
+        from services import challenge_ops
+        self._seed_scores(token, [(11, 3), (22, 2), (33, 1)])
+        with patch.object(challenge_ops, "send_delivery", return_value=True):
+            result=bot._challenge_finish_and_settle(token)
+            self.assertEqual(bot._challenge_finish_and_settle(token), "")
+        awards=challenge_ops.awards(token)
+        self.assertEqual([(a["user_id"],a["vip_days"]) for a in awards],[(11,7),(22,4),(33,2)])
+        self.assertEqual(len([d for d in challenge_ops.deliveries(token) if d["kind"]=="winner-result"]),3)
+        self.legacy_db.add_vip.assert_not_called()
+        self.assertIn("نتایج نهایی",result)
 
     def test_cancelling_result_broadcast_does_not_restore_finished_status(self):
         self.activate()
@@ -288,12 +307,18 @@ class ChallengeTests(unittest.TestCase):
         self.assertEqual(bot_settings.get("challenge_status"), "cancelled")
 
     def test_envelope_reward_still_does_not_grant_vip(self):
-        self.start(reward_type="envelope", reward_amount=500000, start_time="21:30")
-        challenge.transition(self.token(), "scheduled", "active")
-        self.legacy_db.get_top_hunters_window.return_value = [{"owner_id": 11, "first_name": "A", "snoops": 10}]
-        bot._challenge_finish_and_settle(self.token())
+        admin.challenge_start(24,0,start_time="21:30",start_day="2026-12-05",
+            prizes={"1":{"xp":0,"vip_days":0,"cash_toman":500000},"2":{},"3":{}})
+        token=self.token(); challenge.transition(token,"scheduled","active")
+        from services import challenge_ops
+        self._seed_scores(token,[(11,1)])
+        with patch.object(challenge_ops,"send_delivery",return_value=True):
+            result=bot._challenge_finish_and_settle(token)
         self.legacy_db.add_vip.assert_not_called()
-        self.assertIn("500٬000", self.bot.send_message.call_args_list[0].args[1])
+        award=challenge_ops.awards(token)[0]
+        self.assertEqual((award["cash_toman"],award["cash_status"]),(500000,"pending"))
+        self.assertIn("500٬000",result)
+        self.assertIn("در انتظار تسویهٔ دستی",result)
 
     def test_non_challenge_broadcast_is_not_cancelled(self):
         challenge.cancel()
@@ -313,9 +338,10 @@ class ChallengeTests(unittest.TestCase):
         with TestClient(app) as client:
             bad = client.post("/api/admin/challenge", json={"action": "start", "start_time": "25:00"})
             self.assertEqual(bad.status_code, 422)
-            response = client.post("/api/admin/challenge", json={"action": "start", "start_time": "21:30"})
+            response = client.post("/api/admin/challenge", json={"action": "start", "start_time": "21:30", "min_participants": 4})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()["data"]["start_time"], "21:30")
+            self.assertEqual(response.json()["data"]["config"]["min_participants"], 4)
             self.assertEqual(client.get("/api/admin/challenge").json()["data"]["start_time"], "21:30")
             self.assertEqual(client.post("/api/admin/challenge", json={"action": "cancel"}).json()["data"]["status"], "cancelled")
             self.assertEqual(bot_settings.get("challenge_announce_pending"), "0")
@@ -367,9 +393,22 @@ class ChallengeTests(unittest.TestCase):
         with patch.object(bot, "_challenge_now_tehran", return_value=NOW):
             inline_branch('admin_challenge_prize', namespace)()
         namespace['set_user_state'].assert_called_once_with(
-            999, ('admin_challenge_confirm', (24, 7, '21:30', '2026-12-05')))
-        self.assertIn('21:30', self.bot.reply_to.call_args.args[1])
-        self.assertIn('2026-12-05', self.bot.reply_to.call_args.args[1])
+            999, ('admin_challenge_fee', {'hours': 24, 'start_time': '21:30', 'start_day': '2026-12-05', 'vip1': 7}))
+        self.assertIn('هزینهٔ ورود', self.bot.reply_to.call_args.args[1])
+
+    def _seed_scores(self, token, scores):
+        from services import challenge_ops
+        for owner, count in scores:
+            db.execute("INSERT INTO users(user_id,first_name,joined_at) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING",
+                       (owner,str(owner),"2026-12-01T10:00:00+00:00"))
+            challenge_ops.begin_join(owner,token)
+            db.execute("UPDATE challenge_entries SET joined_at=? WHERE challenge_id=? AND user_id=?",
+                       ("2026-12-05 18:00:00",token,owner))
+            clickers=range(owner*10,owner*10+count)
+            for clicker in clickers:
+                db.execute("INSERT INTO users(user_id,first_name) VALUES(?,?) ON CONFLICT(user_id) DO NOTHING",(clicker,str(clicker)))
+                db.execute("INSERT INTO clicks(owner_id,clicker_id,clicked_at,is_new_user) VALUES(?,?,?,1)",
+                           (owner,clicker,"2026-12-05 18:01:00"))
 
     def inline_namespace(self, state_name, value, text):
         return dict(state=(state_name, value), text=text, message=Mock(), chat_id=999,

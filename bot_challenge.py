@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import io
 import logging
 import threading
@@ -45,23 +46,30 @@ def _broadcast_to_all_users(text, markup=None, challenge_id=None, statuses=("sch
         return challenge_id is None or challenge.is_current(challenge_id, statuses)
 
     sent = 0
+    delivery_kind="broadcast-"+hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16]
     with bot_sender.priority(bot_sender.BULK), bot_sender.send_guard(allowed):
         for uid in db.get_broadcast_targets():
-            if not allowed():
-                break
+            if not allowed(): break
+            did=None
             try:
+                if challenge_id is not None:
+                    from services import challenge_ops
+                    did=challenge_ops.register_delivery(challenge_id,int(uid),delivery_kind,str(text))
+                    delivery_row=challenge_ops.delivery(did)
+                    if delivery_row and delivery_row["status"]=="sent": continue
                 bot.send_message(uid, text, reply_markup=markup)
                 sent += 1
+                if did is not None: challenge_ops.delivery_result(did,True)
             except bot_sender.SendCancelled:
+                if did is not None: challenge_ops.delivery_result(did,False,"challenge phase changed or cancelled")
                 break
             except ApiTelegramException as e:
+                if did is not None: challenge_ops.delivery_result(did,False,str(e))
                 if e.error_code == 403:
-                    try:
-                        db.mark_user_blocked_bot(uid)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                    try: db.mark_user_blocked_bot(uid)
+                    except Exception: pass
+            except Exception as e:
+                if did is not None: challenge_ops.delivery_result(did,False,str(e))
             time.sleep(0.05)
     return sent
 
@@ -117,32 +125,27 @@ def _challenge_remaining_str():
     return f"{to_persian_digits(m)} دقیقه"
 
 def _challenge_standings_text(top=3, with_count=False):
-    """v3.24.1: جدول زندهٔ برترین‌های چالش جاری (فقط فضول‌های جدید، در بازهٔ شمارش).
-    v3.18 → v3.24.1: پیش‌فرض ۳ نفر برتر.
-    with_count=False (کاربر): فقط مدال + نام — تعداد در دکمه‌های شیشه‌ای هست
-    و سطر فارسی/انگلیسی + عدد ناخوانا می‌شد.
-    with_count=True (ادمین): سطر با تعداد فضول.
-    v3.24.6: کوئری برترین‌ها از کش ۳۰ ثانیه‌ای (لایهٔ عمومی)."""
-    win = _challenge_window()
-    if not win:
+    """نمایش رتبه‌بندی فقط برای ثبت‌نام‌شده‌های تأییدشدهٔ چالش جاری."""
+    token=challenge.run_id(challenge.snapshot())
+    if not token:
         return "هنوز شکاری ثبت نشده — اولین نفر باش! 🏁"
-    rows = _challenge_cached(("top", win[0], win[1], top),
-                             lambda: db.get_top_hunters_window(win[0], win[1], top),
-                             ttl=_CHALLENGE_CACHE_TTL_BOARD)
+    try:
+        from services import challenge_ops
+        rows=_challenge_cached(("top",token,top),lambda:[r for r in challenge_ops.leaderboard(token,top*5) if int(r.get('score',0))>0][:top],ttl=_CHALLENGE_CACHE_TTL)
+    except Exception as exc:
+        logger.error("challenge standings error: %s",exc); rows=[]
     if not rows:
-        return "هنوز هیچ فضولی شکار نشده — اولین نفر باش! 🏁"
-    icons = ['🥇', '🥈', '🥉', '🎖️']
-    lines = []
-    for i, r in enumerate(rows):
-        try:
-            _r_vip = db.is_vip(r['owner_id'])
-        except Exception:
-            _r_vip = False
-        _row_tmpl = texts.CHALLENGE_STANDINGS_ROW_COUNT if with_count else texts.CHALLENGE_STANDINGS_ROW
-        lines.append(_row_tmpl.format(
-            icon=icons[i] if i < len(icons) else "•",
-            name=crown_name(sanitize_name(r['first_name'] or 'بی‌نام'), _r_vip),
-            snoops=to_persian_digits(r['snoops'])))
+        return "هنوز هیچ شرکت‌کننده‌ای ثبت‌نام نکرده یا امتیازی نگرفته است. 🏁"
+    icons=['🥇','🥈','🥉','🎖️']; lines=[]
+    for i,r in enumerate(rows):
+        uid=int(r['owner_id'])
+        try: is_vip=db.is_vip(uid)
+        except Exception: is_vip=False
+        try: name=r.get('display_name') or (f"{r.get('first_name') or ''} {r.get('last_name') or ''}".strip()) or 'بی‌نام'
+        except Exception: name='بی‌نام'
+        lines.append((texts.CHALLENGE_STANDINGS_ROW_COUNT if with_count else texts.CHALLENGE_STANDINGS_ROW).format(
+            icon=icons[i] if i<len(icons) else '•',name=crown_name(sanitize_name(name),is_vip),
+            snoops=to_persian_digits(r['score'])))
     return "\n".join(lines)
 
 
@@ -173,33 +176,19 @@ def _challenge_cached(key, fn, ttl=None):
     return val
 
 def _challenge_motivation_text(user_id):
-    """v3.24.1: پیام انگیزشی شخصی بر اساس فاصله تا رتبهٔ ۳ (سکوی برنز).
-    روی سکو → تشویقِ ماندن | نزدیک سکو → فاصلهٔ دقیق | بدون امتیاز → دعوت به شروع.
-    v3.24.6: رتبه/امتیاز از کش ۵ ثانیه‌ای، پودیوم از لایهٔ ۳۰ ثانیه‌ای."""
-    win = _challenge_window()
-    if not win:
-        return ""
+    token=challenge.run_id(challenge.snapshot())
+    if not token: return ""
     try:
-        rank = _challenge_cached(("rank", user_id, win[0], win[1]),
-                                 lambda: db.get_challenge_rank(user_id, win[0], win[1]))
-        score = _challenge_cached(("score", user_id, win[0], win[1]),
-                                  lambda: db.get_challenge_score(user_id, win[0], win[1]))
-        if rank and rank <= 3:
-            return texts.CHALLENGE_ON_PODIUM
-        if not score:
-            return texts.CHALLENGE_NO_SCORE_YET
-        podium_rows = _challenge_cached(("top3", win[0], win[1]),
-                                        lambda: db.get_top_hunters_window(win[0], win[1], 3),
-                                        ttl=_CHALLENGE_CACHE_TTL_BOARD)
-        if podium_rows and len(podium_rows) >= 3:
-            third_score = podium_rows[2]['snoops']
-            gap = (third_score or 0) - (score or 0) + 1  # +1: باید از نفر سوم جلو بزند
-            if gap <= 3:
-                return texts.CHALLENGE_GAP_TO_PODIUM.format(gap=to_persian_digits(gap))
-        return ""  # فاصله زیاد — پیام نمی‌دهیم تا ناامید نشود
-    except Exception as e:
-        logger.error("challenge motivation error: %s", e)
-        return ""
+        from services import challenge_ops
+        rows=challenge_ops.leaderboard(token,5000)
+        mine=next((i for i,r in enumerate(rows,1) if int(r['owner_id'])==int(user_id)),None)
+        if mine and mine<=3: return texts.CHALLENGE_ON_PODIUM
+        if not mine: return texts.CHALLENGE_NO_SCORE_YET
+        if len(rows)>=3:
+            gap=int(rows[2]['score'])-int(rows[mine-1]['score'])+1
+            if gap<=3: return texts.CHALLENGE_GAP_TO_PODIUM.format(gap=to_persian_digits(gap))
+    except Exception as exc: logger.error("challenge motivation error: %s",exc)
+    return ""
 
 def _challenge_start_challenge_preview(hours, prize_days, start_time="00:00", start_day=None):
     """Preview the counting window at the chosen Tehran day/time (start_day=None → tomorrow)."""
@@ -211,19 +200,12 @@ def _challenge_start_challenge_preview(hours, prize_days, start_time="00:00", st
 
 
 def _challenge_start_challenge(hours, prize_days, start_time="00:00", start_day=None):
-    """Create an inline-panel challenge atomically, using the shared lifecycle."""
-    start_time = challenge.normalize_start_time(start_time)
-    preview = _challenge_start_challenge_preview(hours, prize_days, start_time, start_day=start_day)
-    start_s, end_s = preview[:2]
-    start_teh = datetime.datetime.strptime(start_s, _CHAL_FMT).replace(tzinfo=datetime.timezone.utc).astimezone(TEHRAN_TZ)
-    challenge.schedule({
-        "challenge_start_utc": start_s, "challenge_end_utc": end_s,
-        "challenge_start_time": start_time, "challenge_hours": int(hours),
-        "challenge_start_day": start_day or start_teh.date().isoformat(),
-        "challenge_reward_days": int(prize_days), "challenge_reward_type": "vip",
-        "challenge_reward_amount": 0, "challenge_announce_text": "",
-        "challenge_announce_pending": "1", "challenge_date": start_teh.date().isoformat(),
-    })
+    """Inline and Mini App share the exact same persistent configuration path."""
+    from services import admin as admin_service
+    start_time=challenge.normalize_start_time(start_time)
+    preview=_challenge_start_challenge_preview(hours,prize_days,start_time,start_day=start_day)
+    admin_service.challenge_start(int(hours),int(prize_days),start_time=start_time,start_day=start_day,
+        prizes={"1":{"xp":0,"vip_days":int(prize_days),"cash_toman":0},"2":{"xp":0,"vip_days":max(0,int(prize_days)*60//100),"cash_toman":0},"3":{"xp":0,"vip_days":max(0,int(prize_days)*30//100),"cash_toman":0}})
     return preview
 
 def _challenge_prize_for_rank(rank, reward_days):
@@ -300,133 +282,115 @@ def _challenge_prize_dict(reward_days):
     }
 
 def _challenge_finish_and_settle(challenge_id=None):
-    """v3.18 → v3.24.2 → v4.6: پایان چالش + تسویه.
-    جایزهٔ VIP: رتبهٔ ۱ کامل، رتبهٔ ۲ ۶۰٪، رتبهٔ ۳ ۳۰٪ — هم‌امتیازها جایزهٔ همان رتبه را می‌گیرند.
-    جایزهٔ پاکت (envelope): هیچ VIP فعال نمی‌شود؛ برندگان اعلام و لیست توزیع دستی برای ادمین فرستاده می‌شود.
-    امتیاز صفر جایزه ندارد. خروجی: متن اعلام نتایج (برای اطلاع ادمین)."""
-    state = challenge.snapshot()
-    token = challenge_id or challenge.run_id(state)
-    # Claim once before granting prizes. A stale tick must never overwrite a
-    # cancellation (or settle a newly-created challenge).
-    if not challenge.claim_settlement(token):
-        return ""
-    win = (state.get("challenge_start_utc"), state.get("challenge_end_utc"))
-    rtype = state.get("challenge_reward_type") or "vip"
-    reward_days = int(state.get("challenge_reward_days") or 3)
-    reward_amount = int(state.get("challenge_reward_amount") or 0)
-    if all(win):
-        rows = db.get_top_hunters_window(win[0], win[1], 100)
+    """Idempotent settlement: per-winner rewards are atomic, notifications are retryable."""
+    from services import challenge_ops
+    state=challenge.snapshot(); token=challenge_id or challenge.run_id(state)
+    if not challenge.claim_settlement(token): return ""
+    cfg=challenge_ops.config(token)
+    ranked=challenge_ops.calculate_awards(token)
+    awards=challenge_ops.create_awards(token,ranked,cfg.get("prizes",{}))
+    grouped={1:[],2:[],3:[]}
+    award_map={int(a["user_id"]):a for a in awards}
+    for rank,row in ranked:
+        a=award_map.get(int(row["owner_id"]))
+        if a: grouped[rank].append((row,a))
+    lines=[]
+    for rank in (1,2,3):
+        icon={1:"🥇",2:"🥈",3:"🥉"}[rank]
+        for row,a in grouped[rank]:
+            prize=[]
+            if a["xp"]: prize.append(f"{to_persian_digits(a['xp'])} XP")
+            if a["vip_days"]: prize.append(f"{to_persian_digits(a['vip_days'])} روز VIP")
+            if a["cash_toman"]: prize.append(f"پاکت { _challenge_money_fa(a['cash_toman']) } تومان (در انتظار تسویهٔ دستی)")
+            name=sanitize_name((row.get("first_name") or "بی‌نام"))
+            shown=escape_md(name) if 'escape_md' in globals() else name
+            lines.append(f"{icon} *{shown}* — {to_persian_digits(row['score'])} فضول | {(' + '.join(prize) if prize else 'بدون جایزهٔ تنظیم‌شده')}")
+            personal=(f"🏆 *تبریک! شما در چالش فضول‌گیر برتر رتبهٔ {to_persian_digits(rank)} را کسب کردید!*\n\n"
+                      f"🎯 امتیاز نهایی: *{to_persian_digits(row['score'])} فضول جدید*\n")
+            if a["xp"]: personal+=f"✨ {to_persian_digits(a['xp'])} XP به حساب شما اضافه شد.\n"
+            if a["vip_days"]: personal+=f"👑 {to_persian_digits(a['vip_days'])} روز VIP برای شما فعال شد.\n"
+            if a["cash_toman"]: personal+=f"🧧 پاکت { _challenge_money_fa(a['cash_toman']) } تومان ثبت شد و در انتظار تسویهٔ سوپرادمین است.\n"
+            personal+="\n💛 از رقابت جذابت ممنونیم؛ منتظر رویدادهای بعدی باش!"
+            delivery_id=challenge_ops.register_delivery(token,int(row["owner_id"]),"winner-result",personal)
+            challenge_ops.send_delivery(delivery_id)
+    if lines:
+        announce=("🏁 *نتایج نهایی چالش فضول‌گیر برتر* 🏆\n\n"+
+                  "\n".join(lines)+"\n\n🎉 به همهٔ برندگان تبریک می‌گوییم و از تمام کارآگاهان شرکت‌کننده ممنونیم!")
     else:
-        rows = []
-    if rows and rows[0]['snoops'] >= 1:
-        # رتبه‌گذاری با هم‌امتیاز: هر گروه هم‌امتیاز، رتبهٔ بالاترین عضو گروه را می‌گیرد
-        ranked = []  # (rank, row)
-        rank = 1
-        prev_score = None
-        for i, r in enumerate(rows[:25]):  # سقف محاسبه: ۲۵ نفر اول
-            score = r['snoops']
-            if score < 1:
-                break
-            if score != prev_score:
-                rank = i + 1
-                prev_score = score
-            if rank > 3:
-                break
-            ranked.append((rank, r))
-        top_score = rows[0]['snoops']
-        if rtype == "envelope":
-            # ── v4.6: جایزهٔ پاکت — بدون فعال‌سازی خودکار VIP؛ توزیع دستی توسط ادمین ──
-            payout = {1: [], 2: [], 3: []}  # (name, user_id, amount)
-            for rank, r in ranked:
-                amt = _challenge_envelope_for_rank(rank, reward_amount)
-                if amt > 0:
-                    payout[rank].append((sanitize_name(r['first_name'] or 'بی‌نام'), r['owner_id'], amt))
-            names = "، ".join(n for n, _, _ in payout[1]) or "—"
-            second_line = ""
-            if payout[2]:
-                second_line = "\n🥈 نفر دوم: " + "، ".join(n for n, _, _ in payout[2]) + f" — پاکت {_challenge_money_fa(payout[2][0][2])} تومان\n"
-            third_line = ""
-            if payout[3]:
-                third_line = "\n🥉 نفر سوم: " + "، ".join(n for n, _, _ in payout[3]) + f" — پاکت {_challenge_money_fa(payout[3][0][2])} تومان\n"
-            announce = texts.CHALLENGE_RESULT_ENVELOPE.format(
-                names=names,
-                snoops=to_persian_digits(top_score),
-                first_prize=("پاکت " + _challenge_money_fa(_challenge_envelope_for_rank(1, reward_amount)) + " تومان"),
-                second_line=second_line + ("\n" if second_line else ""),
-                third_line=third_line + ("\n" if third_line else ""))
-            # پیام تسویهٔ دستی برای ادمین: لیست برندگان با شناسه و مبلغ
-            try:
-                winner_lines = "\n".join(
-                    ("🥇 " if rk == 1 else "🥈 " if rk == 2 else "🥉 ") + f"{nm} (id{to_persian_digits(uid)}) — پاکت {_challenge_money_fa(am)} تومان"
-                    for rk, rows_by in payout.items() for (nm, uid, am) in rows_by)
-                with bot_sender.send_guard(lambda: challenge.is_current(token, ("active",))):
-                    if challenge.is_current(token, ("active",)):
-                        bot.send_message(ADMIN_ID, texts.ADMIN_CHALLENGE_ENVELOPE_SETTLE.format(winner_lines=winner_lines or "—"))
-            except Exception as e:
-                logger.error(f"challenge envelope settle DM error: {e}")
-        else:
-            # اعطای جوایز VIP
-            payout_names = {1: [], 2: [], 3: []}
-            for rank, r in ranked:
-                if not challenge.is_current(token, ("active",)):
-                    return ""
-                days = _challenge_prize_for_rank(rank, reward_days)
-                if days > 0:
-                    try:
-                        db.add_vip(r['owner_id'], days)
-                    except Exception:
-                        pass
-                    payout_names[rank].append(sanitize_name(r['first_name'] or 'بی‌نام'))
-            names = "، ".join(payout_names[1]) or "—"
-            # خطوط جایزهٔ دوم/سوم — فقط وقتی برندهٔ آن رتبه وجود دارد؛ اعداد = همان گردشدهٔ واقعی
-            second_line = ""
-            if payout_names[2]:
-                second_line = "\n🥈 نفر دوم: " + "، ".join(payout_names[2]) + f" — {to_persian_digits(_challenge_prize_for_rank(2, reward_days))} روز VIP\n"
-            third_line = ""
-            if payout_names[3]:
-                third_line = "\n🥉 نفر سوم: " + "، ".join(payout_names[3]) + f" — {to_persian_digits(_challenge_prize_for_rank(3, reward_days))} روز VIP\n"
-            announce = texts.CHALLENGE_RESULT.format(
-                names=names,
-                snoops=to_persian_digits(top_score),
-                reward_days=to_persian_digits(reward_days),
-                second_line=second_line + ("\n" if second_line else ""),
-                third_line=third_line + ("\n" if third_line else ""))
-    else:
-        announce = texts.CHALLENGE_NO_WINNER
-    try:
-        _broadcast_to_all_users(announce, challenge_id=token, statuses=("active",))
-    except Exception as e:
-        logger.error(f"challenge result broadcast error: {e}")
-    challenge.transition(token, "active", "finished")
+        announce=("🏁 *چالش فضول‌گیر برتر به پایان رسید*\n\n"
+                  "این دوره امتیاز واجد شرایطی ثبت نشد؛ جایزه‌ای تسویه نگردید.\n"
+                  "💛 از همراهی شما ممنونیم؛ برای رقابت بعدی آماده باشید!")
+    challenge_ops.save_result(token,{"winners":[{"rank":r,"user_id":int(row["owner_id"]),"score":row["score"],**award_map.get(int(row["owner_id"]),{})} for r,row in ranked],"finished_at":_challenge_utcnow().isoformat()})
+    _broadcast_to_all_users(announce,challenge_id=token,statuses=("active",))
+    challenge.transition(token,"active","finished")
     return announce
 
+def _challenge_registration_markup():
+    try:
+        m=types.InlineKeyboardMarkup(row_width=1)
+        m.add(types.InlineKeyboardButton("📝 مشاهدهٔ شرایط و ثبت‌نام در چالش",callback_data="challenge_join",style="primary"))
+        return m
+    except Exception: return None
+
+
+def _challenge_announce_worker(token: str, text: str) -> None:
+    try:
+        _broadcast_to_all_users(text,_challenge_registration_markup(),challenge_id=token,statuses=("scheduled",))
+    finally:
+        challenge.complete_announcement(token)
+
+
 def _challenge_tick():
-    """Advance a snapshot with compare-and-set; all broadcasts belong to a run."""
-    state = challenge.snapshot()
-    token = challenge.run_id(state)
-    status = state.get("challenge_status", "")
-    now_s = _challenge_utcnow().strftime(_CHAL_FMT)
-    if status == "scheduled" and challenge.claim_announcement(token):
-        custom = (state.get("challenge_announce_text", "") or "").strip()
-        announce = custom or texts.CHALLENGE_ANNOUNCE.format(
-            **_challenge_prize_dict(db.get_setting_int("challenge_reward_days", 3)),
-            count_start=_challenge_utc_to_tehran_str(state.get("challenge_start_utc", "")),
-            duration_hours=to_persian_digits(db.get_setting_int("challenge_hours", 24)))
-        threading.Thread(target=_broadcast_to_all_users, args=(announce,),
-                         kwargs={"challenge_id": token, "statuses": ("scheduled",)}, daemon=True).start()
-    if status == "scheduled":
-        start = state.get("challenge_start_utc", "")
-        if start and now_s >= start and challenge.transition(token, "scheduled", "active"):
-            announce = texts.CHALLENGE_COUNT_START.format(
-                **_challenge_prize_dict(db.get_setting_int("challenge_reward_days", 3)),
-                duration_hours=to_persian_digits(db.get_setting_int("challenge_hours", 24)))
-            threading.Thread(target=_broadcast_to_all_users, args=(announce,),
-                             kwargs={"challenge_id": token, "statuses": ("active",)}, daemon=True).start()
+    """Recoverable lifecycle tick; announcement and settlement use expiring leases."""
+    state=challenge.snapshot(); token=challenge.run_id(state)
+    status=state.get("challenge_status",""); now_s=_challenge_utcnow().strftime(_CHAL_FMT)
+    if status in ("scheduled","active") and state.get("challenge_announce_pending")=="1" and challenge.claim_announcement(token):
+        custom=(state.get("challenge_announce_text","") or "").strip()
+        if not custom:
+            from services import challenge_ops
+            cfg=challenge_ops.config(token); prizes=cfg.get("prizes",{}); prize_lines=[]
+            labels={1:"🥇",2:"🥈",3:"🥉"}
+            for rank in (1,2,3):
+                p=prizes.get(str(rank),{}); bits=[]
+                if p.get("xp"): bits.append(f"{to_persian_digits(p['xp'])} XP")
+                if p.get("vip_days"): bits.append(f"{to_persian_digits(p['vip_days'])} روز VIP")
+                if p.get("cash_toman"): bits.append(f"پاکت {_challenge_money_fa(p['cash_toman'])} تومان")
+                if bits: prize_lines.append(labels[rank]+" "+" + ".join(bits))
+            prize_text="\n".join(prize_lines) if prize_lines else "هنوز جایزه‌ای تنظیم نشده"
+            fee=int(cfg.get("entry_fee_toman",0) or 0)
+            fee_text="رایگان" if fee==0 else f"{to_persian_digits(fee)} تومان — ثبت‌نام پس از پرداخت قطعی می‌شود"
+            minimum=int(cfg.get("min_participants",0) or 0)
+            minimum_text=f"حداقل {to_persian_digits(minimum)} ثبت‌نام قطعی؛ در غیر این‌صورت چالش لغو می‌شود" if minimum else "بدون حداقل ثبت‌نام"
+            custom=("🏆 *چالش فضول‌گیر برتر شروع می‌شود!* 🕵️\n\n"
+                f"⏳ مدت رقابت: *{to_persian_digits(cfg.get('hours',24))} ساعت*\n"
+                f"🕛 زمان آغاز: *{_challenge_utc_to_tehran_str(state.get('challenge_start_utc',''))}* به وقت تهران\n"
+                f"🎟️ هزینهٔ ورود: *{fee_text}*\n"
+                f"👥 حدنصاب آغاز: *{minimum_text}*\n"
+                f"🎁 جوایز:\n{prize_text}\n\n"
+                "✅ برای شرکت، از منوی ربات روی دکمهٔ «🏆 فضول‌گیر برتر» بزن و ثبت‌نامت را تکمیل کن.\n"
+                "📌 فقط کلیک‌های واجد شرایطِ پس از ثبت‌نام در امتیازت حساب می‌شوند.\n"
+                "🔥 تله‌ات را آماده کن؛ رقابت نزدیک است!")
+        threading.Thread(target=_challenge_announce_worker,args=(token,custom),daemon=True).start()
+    if status=="scheduled":
+        start=state.get("challenge_start_utc","")
+        if start and now_s>=start:
+            from services import challenge_ops
+            cfg=challenge_ops.config(token); minimum=int(cfg.get("min_participants",0) or 0)
+            shortfall=challenge.cancel_if_below_minimum(token,minimum) if minimum>0 else None
+            if shortfall:
+                from services import admin as challenge_admin
+                challenge_admin.challenge_auto_cancel_minimum(token,shortfall["participants"],shortfall["minimum"])
+                return
+        if start and now_s>=start and challenge.transition(token,"scheduled","active"):
+            announce=("🚦 *شروع رسمی شمارش چالش!* 🏁\n\n"
+                      f"⏱️ رقابت {to_persian_digits(state.get('challenge_hours',24))} ساعت ادامه دارد.\n"
+                      "📊 وضعیت زنده را با دکمهٔ چالش در منوی ربات دنبال کنید. موفق باشید! 💪")
+            threading.Thread(target=_broadcast_to_all_users,args=(announce,_challenge_registration_markup()),
+                kwargs={"challenge_id":token,"statuses":("active",)},daemon=True).start()
             logger.info("challenge counting started")
-    elif status == "active":
-        end = state.get("challenge_end_utc", "")
-        if end and now_s >= end:
-            _challenge_finish_and_settle(token)
+    elif status=="active":
+        end=state.get("challenge_end_utc","")
+        if end and now_s>=end: _challenge_finish_and_settle(token)
 
 
 def challenge_loop():
