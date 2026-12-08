@@ -286,6 +286,22 @@ class ChallengeTests(unittest.TestCase):
         self.assertEqual(sent, 1)
         self.bot.send_message.assert_called_once()
 
+    def test_cancelled_broadcast_does_not_send_admin_delivery_report(self):
+        self.start()
+        with patch.object(bot,"ADMIN_ID",999):
+            self.bot.send_message.side_effect = lambda *a, **k: admin.challenge_cancel()
+            bot._broadcast_to_all_users("announcement",challenge_id=self.token())
+        self.assertEqual(self.bot.send_message.call_count,1)
+        self.assertNotIn("گزارش تحویل پیام چالش",self.bot.send_message.call_args.args[1])
+
+    def test_announcement_lease_heartbeat_prevents_second_worker_claim(self):
+        self.start()
+        token=self.token(); owner="worker-one"
+        self.assertTrue(challenge.claim_announcement(token,claim_id=owner))
+        self.assertTrue(challenge.renew_announcement(token,owner))
+        self.assertFalse(challenge.claim_announcement(token,claim_id="worker-two"))
+        self.assertFalse(challenge.renew_announcement(token,"worker-two"))
+
     def test_cancel_then_same_time_restart_does_not_revive_old_broadcast(self):
         self.start()
         self.tick(NOW)

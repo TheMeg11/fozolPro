@@ -115,7 +115,8 @@ def schedule(values: dict) -> str:
         row=conn.execute("SELECT value FROM settings WHERE key='challenge_status'").fetchone()
         if row and row[0] in ("scheduled","active","paused"):
             raise AppError("BUSY","یک چالش در جریان است؛ اول آن را لغو کنید.",409)
-        _write(conn,{**values,"challenge_id":token,"challenge_status":"scheduled","challenge_settlement_id":""})
+        _write(conn,{**values,"challenge_id":token,"challenge_status":"scheduled","challenge_settlement_id":"",
+                     "challenge_announce_claimed_at":"","challenge_announce_claim_id":""})
         conn.execute("INSERT INTO challenge_runs(challenge_id,status,config_json,created_at,result_json) VALUES(?,?,?,?, '{}')",
                      (token,"scheduled",json.dumps(cfg,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
     return token
@@ -124,7 +125,8 @@ def schedule(values: dict) -> str:
 def cancel() -> None:
     token = run_id(snapshot())
     with db.tx() as conn:
-        _write(conn, {"challenge_status": "cancelled", "challenge_announce_pending": "0"})
+        _write(conn, {"challenge_status": "cancelled", "challenge_announce_pending": "0",
+                      "challenge_announce_claimed_at":"","challenge_announce_claim_id":""})
     if token:
         try:
             from services import challenge_ops
@@ -148,7 +150,8 @@ def cancel_if_below_minimum(token: str, minimum: int) -> dict | None:
         if run_id(state)!=token or state.get("challenge_status")!="scheduled": return None
         count=int(conn.execute("SELECT COUNT(*) FROM challenge_entries WHERE challenge_id=? AND status='joined' AND excluded=0",(token,)).fetchone()[0] or 0)
         if count>=minimum: return None
-        _write(conn,{"challenge_status":"cancelled","challenge_announce_pending":"0","challenge_announce_claimed_at":""})
+        _write(conn,{"challenge_status":"cancelled","challenge_announce_pending":"0",
+                     "challenge_announce_claimed_at":"","challenge_announce_claim_id":""})
     challenge_ops.status_changed(token,"cancelled")
     return {"challenge_id":token,"minimum":minimum,"participants":count}
 
@@ -158,7 +161,10 @@ def transition(token: str, expected: str, target: str) -> bool:
         state = dict(conn.execute("SELECT key,value FROM settings WHERE key LIKE 'challenge_%'").fetchall())
         if not token or run_id(state) != token or state.get("challenge_status") != expected:
             return False
-        _write(conn, {"challenge_status": target})
+        updates={"challenge_status":target}
+        if target in ("cancelled","finished"):
+            updates.update({"challenge_announce_pending":"0","challenge_announce_claimed_at":"","challenge_announce_claim_id":""})
+        _write(conn, updates)
     try:
         from services import challenge_ops
         challenge_ops.status_changed(token, target)
@@ -167,9 +173,10 @@ def transition(token: str, expected: str, target: str) -> bool:
     return True
 
 
-def claim_announcement(token: str, lease_seconds: int = 120) -> bool:
-    """Lease the initial announcement; it remains pending until the worker finishes."""
+def claim_announcement(token: str, lease_seconds: int = 120, claim_id: str | None = None) -> bool:
+    """Claim one announcement worker; ownership is renewed while delivery is running."""
     now_utc=datetime.now(timezone.utc)
+    claim_id=claim_id or uuid.uuid4().hex
     with db.tx() as conn:
         state=dict(conn.execute("SELECT key,value FROM settings WHERE key LIKE 'challenge_%'").fetchall())
         if not token or run_id(state)!=token or state.get("challenge_status") not in ("scheduled","active") or state.get("challenge_announce_pending")!="1":
@@ -179,16 +186,29 @@ def claim_announcement(token: str, lease_seconds: int = 120) -> bool:
             if claimed.tzinfo is None: claimed=claimed.replace(tzinfo=timezone.utc)
             if (now_utc-claimed).total_seconds()<max(15,int(lease_seconds)): return False
         except (ValueError,TypeError): pass
+        _write(conn,{"challenge_announce_claimed_at":now_utc.isoformat(),"challenge_announce_claim_id":claim_id})
+        return True
+
+
+def renew_announcement(token: str, claim_id: str, lease_seconds: int = 120) -> bool:
+    """Keep a long broadcast leased; a restarted process can recover after the lease expires."""
+    now_utc=datetime.now(timezone.utc)
+    with db.tx() as conn:
+        state=dict(conn.execute("SELECT key,value FROM settings WHERE key LIKE 'challenge_%'").fetchall())
+        if (not token or run_id(state)!=token or state.get("challenge_status") not in ("scheduled","active")
+                or state.get("challenge_announce_pending")!="1" or state.get("challenge_announce_claim_id")!=claim_id):
+            return False
         _write(conn,{"challenge_announce_claimed_at":now_utc.isoformat()})
         return True
 
 
-def complete_announcement(token: str) -> bool:
+def complete_announcement(token: str, claim_id: str | None = None) -> bool:
     with db.tx() as conn:
         state=dict(conn.execute("SELECT key,value FROM settings WHERE key LIKE 'challenge_%'").fetchall())
-        if not token or run_id(state)!=token or state.get("challenge_status") not in ("scheduled","active"):
+        if (not token or run_id(state)!=token or state.get("challenge_status") not in ("scheduled","active")
+                or (claim_id is not None and state.get("challenge_announce_claim_id")!=claim_id)):
             return False
-        _write(conn,{"challenge_announce_pending":"0","challenge_announce_claimed_at":""})
+        _write(conn,{"challenge_announce_pending":"0","challenge_announce_claimed_at":"","challenge_announce_claim_id":""})
         return True
 
 
