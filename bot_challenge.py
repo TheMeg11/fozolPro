@@ -304,7 +304,8 @@ def _challenge_finish_and_settle(challenge_id=None):
             if a["cash_toman"]: prize.append(f"پاکت { _challenge_money_fa(a['cash_toman']) } تومان (در انتظار تسویهٔ دستی)")
             name=sanitize_name((row.get("first_name") or "بی‌نام"))
             shown=escape_md(name) if 'escape_md' in globals() else name
-            lines.append(f"{icon} *{shown}* — {to_persian_digits(row['score'])} فضول | {(' + '.join(prize) if prize else 'بدون جایزهٔ تنظیم‌شده')}")
+            lines.append(f"{icon} *{shown}* — {to_persian_digits(row['score'])} فضول")
+            lines.extend(f"   • {item}" for item in prize) if prize else lines.append("   • بدون جایزهٔ تنظیم‌شده")
             personal=(f"🏆 *تبریک! شما در چالش فضول‌گیر برتر رتبهٔ {to_persian_digits(rank)} را کسب کردید!*\n\n"
                       f"🎯 امتیاز نهایی: *{to_persian_digits(row['score'])} فضول جدید*\n")
             if a["xp"]: personal+=f"✨ {to_persian_digits(a['xp'])} XP به حساب شما اضافه شد.\n"
@@ -350,12 +351,15 @@ def _challenge_tick():
             from services import challenge_ops
             cfg=challenge_ops.config(token); prizes=cfg.get("prizes",{}); prize_lines=[]
             labels={1:"🥇",2:"🥈",3:"🥉"}
+            rank_names={1:"رتبهٔ اول",2:"رتبهٔ دوم",3:"رتبهٔ سوم"}
             for rank in (1,2,3):
                 p=prizes.get(str(rank),{}); bits=[]
-                if p.get("xp"): bits.append(f"{to_persian_digits(p['xp'])} XP")
-                if p.get("vip_days"): bits.append(f"{to_persian_digits(p['vip_days'])} روز VIP")
-                if p.get("cash_toman"): bits.append(f"پاکت {_challenge_money_fa(p['cash_toman'])} تومان")
-                if bits: prize_lines.append(labels[rank]+" "+" + ".join(bits))
+                if p.get("xp"): bits.append(f"✨ {to_persian_digits(p['xp'])} XP")
+                if p.get("vip_days"): bits.append(f"👑 {to_persian_digits(p['vip_days'])} روز VIP")
+                if p.get("cash_toman"): bits.append(f"🧧 پاکت {_challenge_money_fa(p['cash_toman'])} تومان")
+                if bits:
+                    prize_lines.append(f"{labels[rank]} *{rank_names[rank]}:*")
+                    prize_lines.extend("  "+bit for bit in bits)
             prize_text="\n".join(prize_lines) if prize_lines else "هنوز جایزه‌ای تنظیم نشده"
             fee=int(cfg.get("entry_fee_toman",0) or 0)
             fee_text="رایگان" if fee==0 else f"{to_persian_digits(fee)} تومان — ثبت‌نام پس از پرداخت قطعی می‌شود"

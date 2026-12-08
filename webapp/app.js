@@ -3458,7 +3458,7 @@
           var announceDirty=false; announce.addEventListener('input',function(){announceDirty=true;});
           var hChips=h('div',{class:'chips'},[24,48,72,168].map(function(n){return h('button',{class:'chip',onclick:function(){hours.value=n;refreshAnnounce();}},fa(n)+' ساعت');}));
           function defaultAnnounce(){
-            var lines=[]; [1,2,3].forEach(function(r){var p=prizeInputs[r], parts=[]; if(parseInt(p.xp.value,10)>0)parts.push(fa(parseInt(p.xp.value,10))+' XP'); if(parseInt(p.vip_days.value,10)>0)parts.push(fa(parseInt(p.vip_days.value,10))+' روز VIP'); if(parseInt(p.cash_toman.value,10)>0)parts.push('پاکت '+fa(parseInt(p.cash_toman.value,10))+' تومان'); if(parts.length)lines.push(({1:'🥇',2:'🥈',3:'🥉'})[r]+' '+parts.join(' • '));});
+            var lines=[]; [1,2,3].forEach(function(r){var p=prizeInputs[r], parts=[]; if(parseInt(p.xp.value,10)>0)parts.push('✨ '+fa(parseInt(p.xp.value,10))+' XP'); if(parseInt(p.vip_days.value,10)>0)parts.push('👑 '+fa(parseInt(p.vip_days.value,10))+' روز VIP'); if(parseInt(p.cash_toman.value,10)>0)parts.push('🧧 پاکت '+fa(parseInt(p.cash_toman.value,10))+' تومان'); if(parts.length){lines.push(({1:'🥇 رتبهٔ اول',2:'🥈 رتبهٔ دوم',3:'🥉 رتبهٔ سوم'})[r]+':');parts.forEach(function(part){lines.push('  '+part);});}});
             var dayLabel=startDay.value===tomorrow?'فردا':faDigits(startDay.value||tomorrow);
             var feeLabel=(parseInt(fee.value,10)||0)===0?'رایگان':fa(parseInt(fee.value,10))+' تومان';
             var minValue=parseInt(minParticipants.value,10)||0; var minLabel=minValue?'حداقل '+fa(minValue)+' ثبت‌نام قطعی؛ وگرنه چالش لغو می‌شود':'بدون حداقل ثبت‌نام';

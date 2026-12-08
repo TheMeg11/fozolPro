@@ -181,6 +181,21 @@ class ChallengeTests(unittest.TestCase):
         self.legacy_db.add_vip.assert_not_called()
         self.assertEqual(bot_settings.get("challenge_status"), "scheduled")
 
+    def test_broadcast_button_parser_accepts_safe_bot_callbacks_and_urls(self):
+        tree=ast.parse((ROOT/"main.py").read_text())
+        nodes=[n for n in tree.body if isinstance(n,ast.Assign)
+               and any(isinstance(t,ast.Name) and t.id=="BROADCAST_BOT_ACTIONS" for t in n.targets)]
+        parser=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="parse_button_definitions")
+        namespace={"types":telegram_types,"to_persian_digits":str}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=nodes+[parser],type_ignores=[])),"main.py:broadcast-buttons","exec"),namespace)
+        ok,markup=namespace["parse_button_definitions"]("🔍 تلهٔ من|bot:my_link_show\n📋 فضول‌ها|bot:snooplist_page_1\nسایت|https://example.com")
+        self.assertTrue(ok)
+        self.assertEqual(markup.keyboard[0][0].callback_data,"my_link_show")
+        self.assertEqual(markup.keyboard[1][0].callback_data,"snooplist_page_1")
+        self.assertEqual(markup.keyboard[2][0].url,"https://example.com")
+        ok,_=namespace["parse_button_definitions"]("ادمین|bot:admin_panel")
+        self.assertFalse(ok)
+
     def test_admin_broadcast_uses_parallel_workers_for_10k_scale(self):
         from services.admin import _run_broadcast
         import threading
@@ -224,6 +239,14 @@ class ChallengeTests(unittest.TestCase):
         self.assertEqual(job.args[0], self.token())
         self.assertEqual(bot_settings.get("challenge_announce_pending"), "1")
         self.assertTrue(bot_settings.get("challenge_announce_claimed_at"))
+
+    def test_challenge_announcement_lists_each_rank_and_reward_on_separate_lines(self):
+        self.start(prizes={"1":{"xp":1000,"vip_days":30,"cash_toman":500000},
+                           "2":{"xp":200,"vip_days":7,"cash_toman":0},"3":{}})
+        self.tick(NOW)
+        announcement=DeferredThread.jobs[0].args[1]
+        self.assertIn("🥇 *رتبهٔ اول:*\n  ✨ 1000 XP\n  👑 30 روز VIP\n  🧧 پاکت 500٬000 تومان",announcement)
+        self.assertIn("🥈 *رتبهٔ دوم:*\n  ✨ 200 XP\n  👑 7 روز VIP",announcement)
 
     def test_custom_announcement_is_preserved(self):
         self.start(start_time="21:30", announce_text="متن دلخواه")
