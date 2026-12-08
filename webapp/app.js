@@ -3325,11 +3325,13 @@
             : 'چالش جدید با «شروع چالش» ساخته می‌شود؛ شمارش از تاریخ و ساعت انتخاب‌شدهٔ تهران آغاز می‌شود.')));
         if(c.id&&c.config) w.appendChild(h('div',{class:'card info-rows mt-8'},
           h('div',{class:'info-row'},h('span',null,'👥 ثبت‌نام قطعی'),h('b',null,fa(c.joined_count||0))),
-          h('div',{class:'info-row'},h('span',null,'🎯 حدنصاب آغاز'),h('b',null,Number(c.config.min_participants||0)?fa(c.config.min_participants):'بدون حداقل'))));
+          h('div',{class:'info-row'},h('span',null,'🎯 حدنصاب آغاز'),h('b',null,Number(c.config.min_participants||0)?fa(c.config.min_participants):'بدون حداقل')),
+          h('div',{class:'info-row'},h('span',null,'📝 وضعیت ثبت‌نام'),h('b',null,c.registration_open?'باز':'بسته'))));
         if(c.payments) w.appendChild(h('div',{class:'card info-rows mt-8'},
           h('div',{class:'info-row'},h('span',null,'💳 پرداخت موفق'),h('b',null,fa(c.payments.paid||0))),
           h('div',{class:'info-row'},h('span',null,'⏳ پرداخت در انتظار'),h('b',null,fa(c.payments.pending||0))),
           h('div',{class:'info-row'},h('span',null,'⚠️ پرداخت ناموفق'),h('b',null,fa(c.payments.failed||0))),
+          h('div',{class:'info-row'},h('span',null,'📨 پیام تحویل‌شده'),h('b',null,fa(c.deliveries&&c.deliveries.sent||0))),
           h('div',{class:'info-row'},h('span',null,'📨 پیام ناموفق'),h('b',null,fa(c.deliveries&&c.deliveries.failed||0)))));
         if (c.status === 'scheduled' || c.status === 'active' || c.status === 'paused') {
           if(c.status==='paused') w.appendChild(h('div',{class:'card center mt-12'},'⏸️ چالش مکث است؛ زمان باقی‌مانده تا ادامه محفوظ می‌ماند.'));
@@ -3350,6 +3352,16 @@
           if(c.status==='scheduled') actionButtons.push(h('button',{class:'btn btn-secondary',onclick:function(){startSheet(true);}},icon('edit'),'ویرایش زمان'));
           if(c.status==='active') actionButtons.push(h('button',{class:'btn btn-secondary',onclick:function(){runAction({action:'pause'});}},icon('clock'),'مکث'));
           if(c.status==='paused') actionButtons.push(h('button',{class:'btn btn-primary',onclick:function(){runAction({action:'resume'});}},icon('check'),'ادامه'));
+          if(c.status==='scheduled'||c.status==='active'||c.status==='paused') actionButtons.push(h('button',{class:c.registration_open?'btn btn-secondary':'btn btn-primary',onclick:function(){
+            var next=!c.registration_open;confirmDialog({title:next?'بازکردن ثبت‌نام':'بستن ثبت‌نام',text:next?'کاربران واجدشرایط می‌توانند دوباره وارد رقابت شوند.':'ثبت‌نام جدید متوقف می‌شود؛ رقابت و شمارش ادامه دارد.',ok:next?'بازکردن':'بستن',icon:'users'}).then(function(ok){if(ok)runAction({action:'registration_toggle',registration_open:next});});
+          }},c.registration_open?'🔒 بستن ثبت‌نام':'📝 بازکردن ثبت‌نام'));
+          if(c.status==='active'||c.status==='paused') actionButtons.push(h('button',{class:'btn btn-secondary',onclick:function(){
+            var raw=typeof window!=='undefined'&&window.prompt?window.prompt('چند ساعت به پایان چالش اضافه شود؟ (۱ تا ۱۶۸)','24'):null;if(raw===null)return;var n=parseInt(raw,10);if(!(n>=1&&n<=168)){toast('عدد باید بین ۱ تا ۱۶۸ باشد','error');return;}
+            confirmDialog({title:'تمدید چالش',text:'پایان چالش '+fa(n)+' ساعت عقب می‌رود؛ این تغییر در تاریخچه ثبت می‌شود.',ok:'تأیید تمدید',icon:'clock'}).then(function(ok){if(ok)runAction({action:'extend',extend_hours:n});});
+          }},'⏳ تمدید'));
+          if(c.status==='active') actionButtons.push(h('button',{class:'btn btn-danger',onclick:function(){
+            confirmDialog({title:'پایان فوری چالش',text:'چالش همین حالا بسته و امتیازها تسویه می‌شود.',ok:'ادامه',icon:'alert'}).then(function(first){if(!first)return;confirmDialog({title:'تأیید نهایی',text:'این عملیات پیام نتایج و پیام برندگان را ارسال می‌کند و بازگردانی‌پذیر نیست.',ok:'پایان و تسویه',icon:'x'}).then(function(second){if(second)runAction({action:'finish_now'});});});
+          }},'🏁 پایان فوری'));
           actionButtons.push(h('button',{class:'btn btn-danger',onclick:function(){cancelCh();}},icon('x'),'لغو چالش'));
           w.appendChild(h('div',{class:'btn-row mt-12'},actionButtons));
         } else {
@@ -3454,18 +3466,35 @@
               h('div',{class:'field'},h('label',null,'XP'),xp),h('div',{class:'field'},h('label',null,'روز VIP'),vipDays),h('div',{class:'field'},h('label',null,'پاکت نقدی (تومان)'),cash));
           });
           var rules=h('textarea',{class:'textarea',rows:4,placeholder:'قوانین تکمیلی؛ خالی = قوانین پیش‌فرض'}); rules.value=cfg.rules_text||'';
-          var announce=h('textarea',{class:'textarea',rows:9,style:'min-height:180px;font-size:12.5px;line-height:1.9'});
-          var announceDirty=false; announce.addEventListener('input',function(){announceDirty=true;});
+          var announce=h('textarea',{class:'textarea',rows:8,style:'min-height:160px;font-size:12.5px;line-height:1.9'});
+          var defaultTemplate='🏆 *چالش فضول‌گیر برتر آغاز می‌شود!* 🕵️‍♀️\n\n🎟️ هزینهٔ ورود: *{{entry_fee}}*\n👥 حدنصاب آغاز: *{{minimum}}*\n⏳ مدت رقابت: *{{duration}}*\n🕛 شروع: {{start_date}} ساعت {{start_time}} به وقت تهران\n\n🎁 *جوایز:*\n{{prizes}}\n\n✅ برای شرکت، از منوی ربات ثبت‌نام کن؛ ورود پولی پس از تأیید پرداخت قطعی می‌شود.\n📊 فقط کلیک‌های جدید و یکتای واجد شرایط پس از ثبت‌نام حساب می‌شوند.\n🔥 تله‌ات را آماده کن و برای صدر جدول بجنگ!';
+          announce.value=(editing&&cfg.announce_text)?cfg.announce_text:defaultTemplate;
+          var announcePreview=h('div',{class:'card small',style:'white-space:pre-wrap;line-height:1.8'});
           var hChips=h('div',{class:'chips'},[24,48,72,168].map(function(n){return h('button',{class:'chip',onclick:function(){hours.value=n;refreshAnnounce();}},fa(n)+' ساعت');}));
-          function defaultAnnounce(){
-            var lines=[]; [1,2,3].forEach(function(r){var p=prizeInputs[r], parts=[]; if(parseInt(p.xp.value,10)>0)parts.push('✨ '+fa(parseInt(p.xp.value,10))+' XP'); if(parseInt(p.vip_days.value,10)>0)parts.push('👑 '+fa(parseInt(p.vip_days.value,10))+' روز VIP'); if(parseInt(p.cash_toman.value,10)>0)parts.push('🧧 پاکت '+fa(parseInt(p.cash_toman.value,10))+' تومان'); if(parts.length){lines.push(({1:'🥇 رتبهٔ اول',2:'🥈 رتبهٔ دوم',3:'🥉 رتبهٔ سوم'})[r]+':');parts.forEach(function(part){lines.push('  '+part);});}});
-            var dayLabel=startDay.value===tomorrow?'فردا':faDigits(startDay.value||tomorrow);
-            var feeLabel=(parseInt(fee.value,10)||0)===0?'رایگان':fa(parseInt(fee.value,10))+' تومان';
-            var minValue=parseInt(minParticipants.value,10)||0; var minLabel=minValue?'حداقل '+fa(minValue)+' ثبت‌نام قطعی؛ وگرنه چالش لغو می‌شود':'بدون حداقل ثبت‌نام';
-            return '🏆 *چالش فضول‌گیر برتر آغاز می‌شود!* 🕵️‍♀️\n\n🎟️ هزینهٔ ورود: *'+feeLabel+'*\n👥 حدنصاب آغاز: *'+minLabel+'*\n⏳ مدت شمارش: *'+fa(parseInt(hours.value,10)||24)+' ساعت*\n🕛 شروع: '+dayLabel+' ساعت '+faDigits(startTime.value||'00:00')+' به وقت تهران\n\n🎁 *جوایز:*\n'+(lines.length?lines.join('\n'):'جوایز این دوره هنوز تنظیم نشده است.')+'\n\n✅ برای شرکت، از منوی ربات ثبت‌نام کن؛ ورود پولی فقط پس از تأیید پرداخت قطعی می‌شود.\n📊 فقط کلیک‌های جدید و یکتای واجد شرایط پس از ثبت‌نام حساب می‌شوند.\n🔥 تله‌ات را آماده کن و برای صدر جدول بجنگ!';
+          function challengeFormValues(){
+            var prizeData={}; [1,2,3].forEach(function(r){var p=prizeInputs[r];prizeData[String(r)]={xp:parseInt(p.xp.value,10)||0,vip_days:parseInt(p.vip_days.value,10)||0,cash_toman:parseInt(p.cash_toman.value,10)||0};});
+            var idList=(ids.value||'').split(/[\s,،;]+/).map(function(x){return parseInt(x,10);}).filter(function(x){return Number.isInteger(x)&&x>0;});
+            return {run_id:editing?c.id:null,start_time:startTime.value,start_day:startDay.value,hours:parseInt(hours.value,10)||24,
+              entry_fee_toman:parseInt(fee.value,10)||0,min_participants:parseInt(minParticipants.value,10)||0,eligibility:eligibility.value,
+              new_user_days:parseInt(newDays.value,10)||30,eligible_user_ids:idList,prizes:prizeData,rules_text:rules.value,
+              announce_text:(announce.value||'').trim()};
           }
-          function refreshAnnounce(){if(!announceDirty)announce.value=defaultAnnounce();}
-          [hours,startTime,startDay,fee,minParticipants].forEach(function(el){el.addEventListener('input',refreshAnnounce);}); refreshAnnounce();
+          function renderedTemplate(){
+            var p={},rows=[]; [1,2,3].forEach(function(r){var x=prizeInputs[r],bits=[];if(parseInt(x.xp.value,10)>0)bits.push('✨ '+fa(parseInt(x.xp.value,10))+' XP');if(parseInt(x.vip_days.value,10)>0)bits.push('👑 '+fa(parseInt(x.vip_days.value,10))+' روز VIP');if(parseInt(x.cash_toman.value,10)>0)bits.push('🧧 پاکت '+fa(parseInt(x.cash_toman.value,10))+' تومان');if(bits.length){rows.push(({1:'🥇 رتبهٔ اول:',2:'🥈 رتبهٔ دوم:',3:'🥉 رتبهٔ سوم:'})[r]);bits.forEach(function(bit){rows.push('  • '+bit);});}});
+            var endDay=startDay.value||tomorrow,endTime=startTime.value||'00:00';try{var e=new Date((startDay.value||tomorrow)+'T'+(startTime.value||'00:00')+':00Z');e.setUTCHours(e.getUTCHours()+(parseInt(hours.value,10)||24));endDay=e.toISOString().slice(0,10);endTime=e.toISOString().slice(11,16);}catch(_e){}
+            p={start_date:faDigits(startDay.value||tomorrow),start_time:faDigits(startTime.value||'00:00'),end_date:faDigits(endDay),end_time:faDigits(endTime),
+              duration:fa(parseInt(hours.value,10)||24)+' ساعت',entry_fee:(parseInt(fee.value,10)||0)===0?'رایگان':fa(parseInt(fee.value,10))+' تومان',
+              minimum:(parseInt(minParticipants.value,10)||0)?'حداقل '+fa(parseInt(minParticipants.value,10))+' ثبت‌نام قطعی':'بدون حداقل ثبت‌نام',
+              prizes:rows.join('\n')||'جوایز این دوره تنظیم نشده است.',rules:rules.value||'قوانین پیش‌فرض چالش'};
+            return (announce.value||'').replace(/{{\s*([a-z_]+)\s*}}/g,function(all,key){return Object.prototype.hasOwnProperty.call(p,key)?p[key]:all;});
+          }
+          function refreshAnnounce(){announcePreview.textContent=renderedTemplate();}
+          function insertVariable(name){var token='{{'+name+'}}',a=announce.selectionStart||0,b=announce.selectionEnd||a;announce.value=announce.value.slice(0,a)+token+announce.value.slice(b);announce.focus();announce.selectionStart=announce.selectionEnd=a+token.length;refreshAnnounce();}
+          function sendTest(type){var payload=challengeFormValues();payload.action='test_message';payload.message_type=type;withLoading(announce,api('/admin/challenge',{method:'POST',body:payload})).then(function(){toast('پیام آزمایشی به سوپرادمین تحویل شد ✅','success');},function(e){toast('ارسال آزمایشی ناموفق: '+errMsg(e),'error');});}
+          function buildRequest(action){var request=challengeFormValues();request.action=action;return request;}
+          var variableButtons=['start_date','start_time','end_date','end_time','duration','entry_fee','minimum','prizes','rules'].map(function(v){return h('button',{class:'chip',onclick:function(){insertVariable(v);}},'{{'+v+'}}');});
+          announce.addEventListener('input',refreshAnnounce);
+          [hours,startTime,startDay,fee,minParticipants,rules].forEach(function(el){el.addEventListener('input',refreshAnnounce);}); refreshAnnounce();
           openSheet({title:editing?'ویرایش چالش زمان‌بندی‌شده':'ساخت چالش فضول‌گیر برتر',
             body:h('div',{class:'stack'},
               h('div',{class:'field'},h('label',null,'مدت رقابت (ساعت)'),hChips,hours),
@@ -3476,18 +3505,19 @@
               h('div',{class:'field'},h('label',null,'گروه مجاز'),eligibility),newField,customField,
               h('div',{class:'field'},h('label',null,'جوایز مستقل هر رتبه — می‌توان هر سه نوع را ترکیب کرد'),prizeCards),
               h('div',{class:'field'},h('label',null,'قوانین تکمیلی'),rules),
-              h('div',{class:'field'},h('label',null,'اعلان شروع (قابل ویرایش)'),announce),
-              h('div',{class:'alert warn'},icon('info'),h('div',null,'تساوی: جایزهٔ همان رتبه بین افراد مساوی تقسیم می‌شود؛ رتبه‌های بعدی جایزهٔ کامل خود را می‌گیرند. پس از اولین پرداخت موفق، تنظیمات مالی و شرایط ورود قفل می‌شود.'))),
+              h('div',{class:'field'},h('label',null,'متن اعلان (قالب سفارشی با جای‌نگهدار)'),announce,
+                h('div',{class:'hint'},'هر تغییری در جایزه/تاریخ/مدت، پیش‌نمایش را تازه می‌کند. متن‌های قدیمیِ ثابت برای به‌روزرسانی باید جای‌نگهدار داشته باشند؛ دکمه‌های زیر آن‌ها را درج می‌کنند.'),
+                h('div',{class:'chips'},variableButtons),h('label',{class:'small muted mt-8'},'پیش‌نمایش زنده'),announcePreview),
+              h('div',{class:'field'},h('label',null,'ارسال آزمایشی فقط به سوپرادمین'),h('div',{class:'btn-row'},
+                h('button',{class:'btn btn-secondary btn-sm',onclick:function(){sendTest('registration');}},'📣 اعلان ثبت‌نام'),
+                h('button',{class:'btn btn-secondary btn-sm',onclick:function(){sendTest('start');}},'🚦 شروع رسمی'),
+                h('button',{class:'btn btn-secondary btn-sm',onclick:function(){sendTest('winner');}},'🏅 پیام برنده'),
+                h('button',{class:'btn btn-secondary btn-sm',onclick:function(){sendTest('results');}},'🏁 نتیجهٔ نهایی'))),
+              h('div',{class:'alert warn'},icon('info'),h('div',null,'تساوی: جایزهٔ همان رتبه بین افراد مساوی تقسیم می‌شود؛ رتبه‌های بعدی جایزهٔ کامل خود را می‌گیرند. پس از شروع، جایزه‌ها و قوانین قفل هستند؛ تمام تغییرات پیش از شروع در تاریخچه ثبت می‌شوند.'))),
             actions:[{text:editing?'ذخیرهٔ ویرایش':'زمان‌بندی چالش',icon:'target',onClick:function(close,btn){
               if(!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(startTime.value)){toast('ساعت شروع معتبر انتخاب کنید','error');return;}
               if(!startDay.value||startDay.value<todayTehran){toast('روز شروع نمی‌تواند در گذشته باشد (وقت تهران)','error');return;}
-              var prizeData={}; [1,2,3].forEach(function(r){var p=prizeInputs[r];prizeData[String(r)]={xp:parseInt(p.xp.value,10)||0,vip_days:parseInt(p.vip_days.value,10)||0,cash_toman:parseInt(p.cash_toman.value,10)||0};});
-              var idList=(ids.value||'').split(/[\\s,،;]+/).map(function(x){return parseInt(x,10);}).filter(function(x){return Number.isInteger(x)&&x>0;});
-              var action=editing?'edit':'start';
-              var request={action:action,run_id:c.id,start_time:startTime.value,start_day:startDay.value,hours:parseInt(hours.value,10)||24,
-                entry_fee_toman:parseInt(fee.value,10)||0,min_participants:parseInt(minParticipants.value,10)||0,eligibility:eligibility.value,new_user_days:parseInt(newDays.value,10)||30,eligible_user_ids:idList,
-                prizes:prizeData,rules_text:rules.value,announce_text:(announce.value||'').trim()};
-              if(editing){request.action='edit';}
+              var action=editing?'edit':'start'; var request=buildRequest(action);
               withLoading(btn,api('/admin/challenge',{method:'POST',body:request})).then(function(){close();Cache.del('admin:challenge');Cache.del('admin:stats');toast(editing?'چالش ویرایش شد ✅':'چالش زمان‌بندی شد ✅','success');ctx.reload();},function(e){toast(errMsg(e),'error');});
             }}]
           });

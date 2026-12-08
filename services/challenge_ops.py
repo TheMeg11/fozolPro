@@ -52,6 +52,9 @@ def ensure_schema() -> None:
         c.execute("CREATE INDEX IF NOT EXISTS ix_challenge_entries_run ON challenge_entries(challenge_id,status,excluded)")
         c.execute("CREATE INDEX IF NOT EXISTS ix_challenge_payments_run ON challenge_payments(challenge_id,status)")
         c.execute("CREATE INDEX IF NOT EXISTS ix_challenge_deliveries_status ON challenge_deliveries(challenge_id,status)")
+        c.execute("""CREATE TABLE IF NOT EXISTS challenge_alerts (
+            challenge_id TEXT NOT NULL, alert_key TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY(challenge_id,alert_key))""")
 
 
 def _audit(challenge_id: str, actor_id: int, action: str, target_user_id=None, details=None) -> None:
@@ -75,6 +78,106 @@ def config(challenge_id: str | None = None) -> dict:
         return {}
 
 
+def _fa_digits(value) -> str:
+    return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def default_announcement_template() -> str:
+    return ("🏆 *چالش فضول‌گیر برتر آغاز می‌شود!* 🕵️‍♀️\n\n"
+            "🎟️ هزینهٔ ورود: *{{entry_fee}}*\n👥 حدنصاب آغاز: *{{minimum}}*\n"
+            "⏳ مدت رقابت: *{{duration}}*\n🕛 شروع: {{start_date}} ساعت {{start_time}} به وقت تهران\n\n"
+            "🎁 *جوایز:*\n{{prizes}}\n\n"
+            "✅ برای شرکت، از منوی ربات ثبت‌نام کن؛ ورود پولی پس از تأیید پرداخت قطعی می‌شود.\n"
+            "📊 فقط کلیک‌های جدید و یکتای واجد شرایط پس از ثبت‌نام حساب می‌شوند.\n"
+            "🔥 تله‌ات را آماده کن و برای صدر جدول بجنگ!")
+
+
+def render_announcement(template: str, challenge_id: str | None = None, cfg: dict | None = None,
+                        start_utc: str | None = None, end_utc: str | None = None) -> str:
+    """Interpolate supported challenge placeholders in a custom announcement."""
+    from datetime import datetime, timezone
+    from services.common import TEHRAN
+    from services import challenge
+    cfg = dict(cfg or config(challenge_id))
+    state = challenge.snapshot()
+    start_utc = start_utc or cfg.get("start_utc") or state.get("challenge_start_utc", "")
+    end_utc = end_utc or cfg.get("end_utc") or state.get("challenge_end_utc", "")
+
+    def local_parts(value: str):
+        try:
+            dt = datetime.strptime(str(value), FMT).replace(tzinfo=timezone.utc).astimezone(TEHRAN)
+            return _fa_digits(dt.strftime("%Y-%m-%d")), _fa_digits(dt.strftime("%H:%M"))
+        except (ValueError, TypeError):
+            return "نامشخص", "نامشخص"
+
+    start_date, start_time = local_parts(start_utc)
+    end_date, end_time = local_parts(end_utc)
+    prizes=[]
+    names={1:"رتبهٔ اول",2:"رتبهٔ دوم",3:"رتبهٔ سوم"}
+    for rank in (1,2,3):
+        item=(cfg.get("prizes") or {}).get(str(rank),{}) or {}
+        bits=[]
+        if int(item.get("xp",0) or 0): bits.append(f"✨ {_fa_digits(item['xp'])} XP")
+        if int(item.get("vip_days",0) or 0): bits.append(f"👑 {_fa_digits(item['vip_days'])} روز VIP")
+        if int(item.get("cash_toman",0) or 0): bits.append(f"🧧 پاکت {_fa_digits(int(item['cash_toman']))} تومان")
+        if bits:
+            prizes.append(f"{('🥇','🥈','🥉')[rank-1]} *{names[rank]}:*")
+            prizes.extend("  • "+bit for bit in bits)
+    minimum=int(cfg.get("min_participants",0) or 0)
+    fee=int(cfg.get("entry_fee_toman",0) or 0)
+    values={
+        "start_date":start_date,"start_time":start_time,"end_date":end_date,"end_time":end_time,
+        "duration":_fa_digits(cfg.get("hours",24))+" ساعت",
+        "prizes":"\n".join(prizes) if prizes else "جوایز این دوره تنظیم نشده است.",
+        "entry_fee":"رایگان" if fee==0 else _fa_digits(f"{fee:,}")+" تومان",
+        "minimum":"بدون حداقل ثبت‌نام" if minimum==0 else "حداقل "+_fa_digits(minimum)+" ثبت‌نام قطعی",
+        "rules":cfg.get("rules_text","") or "قوانین پیش‌فرض چالش",
+    }
+    import re
+    return re.sub(r"{{\s*([a-z_]+)\s*}}",lambda match:str(values.get(match.group(1),match.group(0))),str(template or ""))
+
+
+def start_announcement(hours: int) -> str:
+    return ("🚦 *شروع رسمی شمارش چالش!* 🏁\n\n"
+            f"⏱️ رقابت {_fa_digits(hours)} ساعت ادامه دارد.\n"
+            "📊 وضعیت زنده را با دکمهٔ چالش در منوی ربات دنبال کنید. موفق باشید! 💪")
+
+
+def winner_announcement(rank: int, name: str, score: int, prize: dict) -> str:
+    prize=dict(prize or {}); lines=[]
+    if prize.get("xp"): lines.append(f"✨ {_fa_digits(prize['xp'])} XP به حساب شما اضافه شد.")
+    if prize.get("vip_days"): lines.append(f"👑 {_fa_digits(prize['vip_days'])} روز VIP برای شما فعال شد.")
+    if prize.get("cash_toman"): lines.append(f"🧧 پاکت {int(prize['cash_toman']):,} تومان ثبت شد و در انتظار تسویهٔ سوپرادمین است.")
+    return (f"🏆 *تبریک! شما در چالش فضول‌گیر برتر رتبهٔ {_fa_digits(rank)} را کسب کردید!*\n\n"
+            f"🎯 امتیاز نهایی: *{_fa_digits(score)} فضول جدید*\n"+"\n".join(lines)+
+            "\n\n💛 از رقابت جذابت ممنونیم؛ منتظر رویدادهای بعدی باش!")
+
+
+def results_announcement(winners: list[dict]) -> str:
+    lines=[]
+    for item in winners:
+        rank=int(item.get("rank",0) or 0)
+        if rank not in (1,2,3): continue
+        icon=("🥇","🥈","🥉")[rank-1]
+        name=str(item.get("name") or "بی‌نام")
+        score=int(item.get("score",0) or 0)
+        prize=item.get("prize") or {}
+        lines.append(f"{icon} *{name}* — {_fa_digits(score)} فضول")
+        bits=[]
+        if prize.get("xp"): bits.append(f"✨ {_fa_digits(prize['xp'])} XP")
+        if prize.get("vip_days"): bits.append(f"👑 {_fa_digits(prize['vip_days'])} روز VIP")
+        if prize.get("cash_toman"):
+            cash=f"{int(prize['cash_toman']):,}".replace(",","٬")
+            bits.append(f"🧧 پاکت {cash} تومان (در انتظار تسویهٔ دستی)")
+        lines.extend("   • "+bit for bit in bits) if bits else lines.append("   • بدون جایزهٔ تنظیم‌شده")
+    if not lines:
+        return ("🏁 *چالش فضول‌گیر برتر به پایان رسید*\n\n"
+                "این دوره امتیاز واجد شرایطی ثبت نشد؛ جایزه‌ای تسویه نگردید.\n"
+                "💛 از همراهی شما ممنونیم؛ برای رقابت بعدی آماده باشید!")
+    return ("🏁 *نتایج نهایی چالش فضول‌گیر برتر* 🏆\n\n"+"\n".join(lines)+
+            "\n\n🎉 به همهٔ برندگان تبریک می‌گوییم و از تمام کارآگاهان شرکت‌کننده ممنونیم!")
+
+
 def record_run(challenge_id: str, status: str, cfg: dict) -> None:
     ensure_schema()
     db.execute("INSERT OR REPLACE INTO challenge_runs(challenge_id,status,config_json,created_at,result_json) VALUES(?,?,?,?, '{}')",
@@ -91,6 +194,28 @@ def status_changed(challenge_id: str, status: str) -> None:
         db.execute("UPDATE challenge_runs SET status=?,ended_at=? WHERE challenge_id=?", (status, now_s, challenge_id))
     else:
         db.execute("UPDATE challenge_runs SET status=? WHERE challenge_id=?", (status, challenge_id))
+
+
+def registration_open(challenge_id: str | None = None) -> bool:
+    cfg=config(challenge_id)
+    return bool(cfg.get("registration_open",True))
+
+
+def _before_challenge_end(state: dict) -> bool:
+    try:
+        deadline=datetime.strptime(state.get("challenge_end_utc", ""),FMT).replace(tzinfo=timezone.utc)
+        return now()<deadline
+    except (ValueError,TypeError):
+        return True
+
+
+def claim_alert(challenge_id: str, alert_key: str) -> bool:
+    """Atomically claim a once-per-run admin alert so challenge ticks don't spam."""
+    ensure_schema()
+    with db.tx() as c:
+        cur=c.execute("INSERT OR IGNORE INTO challenge_alerts(challenge_id,alert_key,created_at) VALUES(?,?,?)",
+                      (challenge_id,str(alert_key),iso()))
+        return cur.rowcount==1
 
 
 def _is_vip(user_id: int) -> bool:
@@ -137,10 +262,14 @@ def begin_join(user_id: int, challenge_id: str | None = None) -> dict:
     token = challenge_id or challenge.run_id(state)
     if not token or challenge.run_id(state) != token or state.get("challenge_status") not in ("scheduled", "active"):
         raise AppError("CHALLENGE_CLOSED", "ثبت‌نام این چالش بسته شده است.", 409)
+    cfg = config(token)
+    if not cfg.get("registration_open",True):
+        raise AppError("REGISTRATION_CLOSED", "ثبت‌نام این چالش موقتاً توسط مدیر بسته شده است.", 409)
+    if state.get("challenge_status")=="active" and not _before_challenge_end(state):
+        raise AppError("CHALLENGE_CLOSED", "مهلت چالش به پایان رسیده است.", 409)
     ok, reason = eligible(user_id, token)
     if not ok:
         raise AppError("NOT_ELIGIBLE", reason, 403)
-    cfg = config(token)
     fee = int(cfg.get("entry_fee_toman", 0) or 0)
     old = db.row("SELECT status,tracking_code FROM challenge_entries WHERE challenge_id=? AND user_id=?", (token, int(user_id)))
     if old and old["status"] == "joined":
@@ -289,6 +418,14 @@ def delivery_result(delivery_id: int, success: bool, error: str = "") -> None:
     else:
         db.execute("UPDATE challenge_deliveries SET status='failed',attempts=attempts+1,last_error=? WHERE id=?",
                    (str(error)[:500], int(delivery_id)))
+
+
+def delivery_counts(challenge_id: str) -> dict:
+    ensure_schema()
+    rows=db.rows("SELECT status,COUNT(*) AS total FROM challenge_deliveries WHERE challenge_id=? GROUP BY status",(challenge_id,))
+    counts={"sent":0,"failed":0,"pending":0}
+    counts.update({str(row["status"]):int(row["total"]) for row in rows})
+    return counts
 
 
 def deliveries(challenge_id: str, status: str | None = None, limit: int = 500) -> list[dict]:

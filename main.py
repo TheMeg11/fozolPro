@@ -5429,7 +5429,7 @@ def _text_handler_inner(message):
         elif state[0] == 'admin_challenge_rules':
             cfg=dict(state[1]); cfg["rules_text"]="" if text.strip()=="-" else text.strip()[:3000]
             set_user_state(chat_id,('admin_challenge_announce',cfg))
-            bot.reply_to(message,"📣 متن اعلان را بفرست؛ برای متن حرفه‌ای خودکار یک خط تیره (-) بفرست.",reply_markup=cancel_markup()); return
+            bot.reply_to(message,"📣 متن اعلان را بفرست؛ برای متن خودکار یک خط تیره (-) بفرست. متغیرهای قابل‌استفاده: {{start_date}}، {{start_time}}، {{end_date}}، {{end_time}}، {{duration}}، {{prizes}}، {{entry_fee}}، {{minimum}}، {{rules}}.",reply_markup=cancel_markup()); return
 
         elif state[0] == 'admin_challenge_announce':
             cfg=dict(state[1]); cfg["announce_text"]="" if text.strip()=="-" else text.strip()[:3000]
@@ -5519,7 +5519,7 @@ def _text_handler_inner(message):
                 day=normalize_start_day(text)
             except Exception as exc: bot.reply_to(message,str(exc),reply_markup=cancel_markup()); return
             set_user_state(chat_id,("admin_challenge_edit_announce",{"hours":hours_val,"time":tm,"day":day}))
-            bot.reply_to(message,"📣 متن اعلان تازه را بفرست؛ برای حفظ متن قبلی، یک خط تیره (-) بفرست:",reply_markup=cancel_markup()); return
+            bot.reply_to(message,"📣 متن اعلان تازه را بفرست؛ برای حفظ متن قبلی، یک خط تیره (-) بفرست. متغیرها: {{start_date}}، {{start_time}}، {{end_date}}، {{end_time}}، {{duration}}، {{prizes}}، {{entry_fee}}، {{minimum}}، {{rules}}.",reply_markup=cancel_markup()); return
 
         elif state[0] == 'admin_challenge_edit_announce':
             data=dict(state[1]); data["announce_input"]=text.strip()
@@ -8124,6 +8124,8 @@ def _callback_handler_impl(call):
                 cfg=challenge_ops.config(token)
                 if not token or get_challenge_status() not in ("scheduled","active"):
                     bot.answer_callback_query(call.id,"⏳ ثبت‌نام این چالش بسته است.",show_alert=True); return
+                if not challenge_ops.registration_open(token):
+                    bot.answer_callback_query(call.id,"⛔ ثبت‌نام این چالش موقتاً توسط مدیر بسته شده است.",show_alert=True); return
                 ok_join,why=challenge_ops.eligible(user_id,token)
                 entry=challenge_ops.participant(token,user_id)
                 fee=int(cfg.get("entry_fee_toman",0) or 0)
@@ -8201,8 +8203,10 @@ def _callback_handler_impl(call):
                     text="🏁 *این دوره از چالش به پایان رسیده است.*\n\nبرای دورهٔ بعدی آماده باش؛ تله‌ات را بساز و لینک را پخش کن! 🔍✨"
                     joined=None
                 markup=types.InlineKeyboardMarkup(row_width=2)
-                if status in ("scheduled","active") and not (joined and joined["status"]=="joined"):
+                if status in ("scheduled","active") and challenge_ops.registration_open(token) and not (joined and joined["status"]=="joined"):
                     markup.add(types.InlineKeyboardButton("📝 شرایط و ثبت‌نام",callback_data="challenge_join",style="primary"))
+                elif status in ("scheduled","active") and not challenge_ops.registration_open(token):
+                    text += "\n\n⛔ ثبت‌نام فعلاً بسته است."
                 if status in ("scheduled","active","paused"):
                     markup.add(types.InlineKeyboardButton("🔄 به‌روزرسانی",callback_data="challenge_info"),
                                types.InlineKeyboardButton("🔍 تلهٔ من",callback_data="my_link_show"))
