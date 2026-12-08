@@ -126,7 +126,7 @@ WHEEL_GIF_FILE_IDS = {
 LINK_TUTORIAL_VIDEO_ID = _env("LINK_TUTORIAL_VIDEO_ID", "133609405:7788517008210599681:1:53d2db8a41de22362faca2bb3c433faa754d335b4e870ee990edd78f98b6dba9")
 
 # ====== تنظیمات پخش همگانی ======
-BROADCAST_WORKERS = 4          # v5.0: ۱۰→۴ — گیت سراسری bot_sender نرخ را تعیین می‌کند؛ نخ بیشتر فقط burst می‌سازد
+BROADCAST_WORKERS = 8          # ارسال گروهی با صف محدود؛ گیت مرکزی همچنان نرخ امن را enforce می‌کند
 BROADCAST_BATCH_SIZE = 25      # تعداد پیام در هر batch
 BROADCAST_BATCH_DELAY = 0.4    # مکث بین batchها (ثانیه) — برای رعایت rate limit
 BROADCAST_TIMEOUT = 300        # مدت زمان حالت پخش همگانی (ثانیه)

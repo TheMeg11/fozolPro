@@ -69,7 +69,7 @@ test('time picker updates the Persian announcement and is submitted to the API',
   const page = render(idle);
   page.open();
   const input = page.sheet.body.find(el => el.type === 'time');
-  const announcement = page.sheet.body.find(el => el.tag === 'textarea');
+  const announcement = page.sheet.body.find(el => el.tag === 'textarea' && el.rows === 9);
   assert.equal(input.value, '00:00');
   input.input('21:30');
   assert.match(announcement.value, /فردا ساعت ۲۱:۳۰ به وقت تهران/);
@@ -77,15 +77,16 @@ test('time picker updates the Persian announcement and is submitted to the API',
   await new Promise(setImmediate);
   assert.equal(page.calls[0].url, '/admin/challenge');
   assert.equal(page.calls[0].body.start_time, '21:30');
+  assert.equal(page.calls[0].body.min_participants, 0);
   assert.match(page.calls[0].body.announce_text, /۲۱:۳۰/);
   assert.equal(page.reloads, 1);
 });
 
 test('editing the announcement is preserved when the time changes', () => {
-  const page = render({ ...idle, start_time: '09:15' });
-  page.open();
+  const page = render({ ...idle, status: 'scheduled', start_time: '09:15' });
+  page.ctx.body.find(el => el.tag === 'button' && el.textContent.includes('ویرایش زمان')).onclick();
   const input = page.sheet.body.find(el => el.type === 'time');
-  const announcement = page.sheet.body.find(el => el.tag === 'textarea');
+  const announcement = page.sheet.body.find(el => el.tag === 'textarea' && el.rows === 9);
   assert.equal(input.value, '09:15');
   announcement.input('متن شخصی ادمین');
   input.input('22:45');
@@ -118,8 +119,11 @@ test('countdown decreases and start/end display uses Tehran independently of bro
 
 test('cancel button sends the shared cancellation API operation', async () => {
   const page = render({ status: 'active', reward_days: 3, remaining_sec: 120, top: [] });
-  page.ctx.body.find(el => el.tag === 'button' && el.textContent === 'لغو فوری چالش').onclick();
+  page.ctx.body.find(el => el.tag === 'button' && el.textContent.includes('لغو چالش')).onclick();
+  assert.match(page.sheet.title, /لغو چالش/);
+  page.sheet.actions[0].onClick(() => {}, {});
   await new Promise(setImmediate);
   assert.equal(page.calls[0].body.action, 'cancel');
+  assert.match(page.calls[0].body.refund_message, /لغو شد/);
   assert.equal(page.reloads, 1);
 });

@@ -211,16 +211,27 @@ class VisibilityIn(BaseModel):
 
 
 class ChallengeIn(BaseModel):
+    action: Literal["start", "cancel", "pause", "resume", "edit", "retry_delivery", "adjust_score", "exclude", "cash_paid"]
     start_time: str = Field(default="00:00", max_length=5)
-    # v5.4: روز شروع — ISO (YYYY-MM-DD) یا «۱» (= فردا)؛ خالی = فردا
     start_day: str | None = Field(default=None, max_length=32)
-    action: Literal["start", "cancel"]
-    # None هم پذیرفته می‌شود (parseInt نامعتبر در JS → null) — مثل رفتار قبلی، پیش‌فرض اعمال می‌شود
-    hours: int | None = Field(default=24, ge=1, le=24 * 60)
-    reward_days: int | None = Field(default=3, ge=0, le=3650)
-    reward_type: str = Field(default="vip", max_length=16)
-    reward_amount: int | None = Field(default=0, ge=0, le=10 ** 9)
+    hours: int | None = Field(default=24, ge=1, le=168)
+    reward_days: int | None = Field(default=0, ge=0, le=3650)
+    reward_type: str = Field(default="multi", max_length=16)
+    reward_amount: int | None = Field(default=0, ge=0, le=2_000_000_000)
     announce_text: str = Field(default="", max_length=3000)
+    rules_text: str = Field(default="", max_length=3000)
+    entry_fee_toman: int | None = Field(default=0, ge=0, le=2_000_000_000)
+    min_participants: int | None = Field(default=None, ge=0, le=100_000)
+    eligibility: Literal["all", "vip", "new", "custom"] = "all"
+    new_user_days: int = Field(default=30, ge=1, le=3650)
+    eligible_user_ids: list[int] = Field(default_factory=list, max_length=5000)
+    prizes: dict[str, dict[str, int]] = Field(default_factory=dict)
+    run_id: str | None = Field(default=None, max_length=64)
+    user_id: int | None = None
+    delta: int | None = Field(default=0, ge=-1_000_000, le=1_000_000)
+    reason: str = Field(default="", max_length=500)
+    note: str = Field(default="", max_length=500)
+    refund_message: str = Field(default="", max_length=2500)
 
 
 class ForcedChannelIn(BaseModel):
@@ -571,15 +582,43 @@ def create_app(bot: Any = None) -> FastAPI:
     def a_challenge(_: dict = Depends(admin_user)):
         return ok(admin_svc.challenge_view())
 
+    @app.get("/api/admin/challenge/participants")
+    def a_challenge_participants(run_id: str, limit: int = 500, offset: int = 0, _: dict = Depends(admin_user)):
+        return ok(admin_svc.challenge_participants(run_id, limit, offset))
+
+    @app.get("/api/admin/challenge/history")
+    def a_challenge_history(limit: int = 50, _: dict = Depends(admin_user)):
+        return ok(admin_svc.challenge_history(limit))
+
+    @app.get("/api/admin/challenge/audit")
+    def a_challenge_audit(run_id: str, limit: int = 200, _: dict = Depends(admin_user)):
+        return ok(admin_svc.challenge_audit(run_id, limit))
+
     @app.post("/api/admin/challenge")
-    def a_challenge_op(body: ChallengeIn, _: dict = Depends(admin_user)):
+    def a_challenge_op(body: ChallengeIn, user: dict = Depends(admin_user)):
+        actor=int(user.get("user_id") or user.get("id") or settings.ADMIN_ID)
         if body.action == "start":
-            # v4.6: نوع جایزه (vip | envelope)، مبلغ پاکت و متن اعلان شروع قابل ویرایش
-            return ok(admin_svc.challenge_start(
-                body.hours or 24, body.reward_days or 3, body.reward_type or "vip",
-                body.reward_amount or 0, body.announce_text or "", body.start_time,
-                start_day=body.start_day))
-        return ok(admin_svc.challenge_cancel())
+            return ok(admin_svc.challenge_start(body.hours or 24, body.reward_days or 0,
+                body.reward_type, body.reward_amount or 0, body.announce_text, body.start_time,
+                start_day=body.start_day, entry_fee_toman=body.entry_fee_toman or 0,
+                min_participants=body.min_participants or 0, eligibility=body.eligibility, new_user_days=body.new_user_days,
+                eligible_user_ids=body.eligible_user_ids, prizes=body.prizes, rules_text=body.rules_text, actor_id=actor))
+        if body.action == "cancel": return ok(admin_svc.challenge_cancel(actor,body.refund_message))
+        if body.action == "pause": return ok(admin_svc.challenge_pause(actor))
+        if body.action == "resume": return ok(admin_svc.challenge_resume(actor))
+        if body.action == "retry_delivery": return ok(admin_svc.challenge_retry_delivery(body.run_id or "", body.user_id))
+        if body.action == "adjust_score":
+            if body.user_id is None: raise AppError("VALIDATION_ERROR","شناسهٔ کاربر الزامی است.",422)
+            return ok(admin_svc.challenge_adjust_score(body.run_id or "",body.user_id,body.delta or 0,body.reason,actor))
+        if body.action == "exclude":
+            if body.user_id is None: raise AppError("VALIDATION_ERROR","شناسهٔ کاربر الزامی است.",422)
+            return ok(admin_svc.challenge_exclude(body.run_id or "",body.user_id,body.reason,actor))
+        if body.action == "cash_paid":
+            if body.user_id is None: raise AppError("VALIDATION_ERROR","شناسهٔ کاربر الزامی است.",422)
+            return ok(admin_svc.challenge_mark_cash_paid(body.run_id or "",body.user_id,actor,body.note))
+        if body.action == "edit":
+            return ok(admin_svc.challenge_edit(body.run_id or "",body.start_time,body.start_day,body.hours,body.announce_text,body.rules_text,actor,body.min_participants))
+        raise AppError("VALIDATION_ERROR", "عملیات چالش نامعتبر است.", 422)
 
     @app.get("/api/admin/forced-channels")
     def a_channels(_: dict = Depends(admin_user)):
