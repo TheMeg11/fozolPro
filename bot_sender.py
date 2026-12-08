@@ -41,7 +41,7 @@ bot_sender.py — v5.1: کنترل نرخ ارسال بله با «اولویت�
 تنظیمات (همهٔ متغیرهای محیطی؛ پیش‌فرض‌ها زیر سقف رسمی بله‌اند):
   SEND_GATE_RATE_PER_SEC=2.8      نرخ کل پیام‌سازها (پاسخ تعاملی + اعلان + پخش)
   SEND_GATE_BURST=3               ظرف لحظه‌ای
-  SEND_BULK_RATE_PER_SEC=2.5      سقف نرخ لِین پخش همگانی (زیر نرخ پایهٔ بله)
+  SEND_BULK_RATE_PER_SEC=2.8      سقف نرخ لِین پخش همگانی (زیر نرخ پایهٔ بله)
   SEND_GATE_EDIT_RATE_PER_SEC=4   نرخ ادیت/حذف/تایپینگ
   SEND_GATE_PER_CHAT_SEC=1.0      حداقل فاصلهٔ دو پیام جدید به یک چت
   SEND_INLINE_MAX_WAIT=10         بودجهٔ انتظار پاسخ تعاملی (ثانیه)
@@ -91,7 +91,7 @@ MAX_GATE_RATE = 2.9    # سقف مطلق گیت کل — همیشه زیر نر�
 MAX_BULK_RATE = 2.8    # سقف مطلق لِین پخش
 RATE_PER_SEC = max(0.5, min(MAX_GATE_RATE, _env_float("SEND_GATE_RATE_PER_SEC", 2.8)))   # پیام/ثانیه (کل)
 BURST = max(1, _env_int("SEND_GATE_BURST", 3))
-BULK_RATE_PER_SEC = max(0.2, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_PER_SEC", 2.5)))
+BULK_RATE_PER_SEC = max(0.2, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_PER_SEC", 2.8)))
 EDIT_RATE_PER_SEC = max(1.0, _env_float("SEND_GATE_EDIT_RATE_PER_SEC", 4.0))
 EDIT_BURST = max(1, _env_int("SEND_GATE_EDIT_BURST", 4))
 PER_CHAT_SEC = max(0.0, _env_float("SEND_GATE_PER_CHAT_SEC", 1.0))            # فاصلهٔ هر چت

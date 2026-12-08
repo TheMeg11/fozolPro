@@ -51,9 +51,9 @@ WEBHOOK_SECRET=
 WEBHOOK_WORKERS=4
 
 # --- ارسال و محدودیت بله (v5.1) ---
-SEND_GATE_RATE_PER_SEC=2.0
+SEND_GATE_RATE_PER_SEC=2.8
 SEND_GATE_BURST=3
-SEND_BULK_RATE_PER_SEC=1.0
+SEND_BULK_RATE_PER_SEC=2.8
 SEND_GATE_EDIT_RATE_PER_SEC=4
 SEND_GATE_EDIT_BURST=4
 SEND_GATE_PER_CHAT_SEC=1.0
@@ -294,8 +294,8 @@ fozol-pro/
 | `WEBHOOK_URL` + `WEBHOOK_SECRET` | ➖ | خالی | هر دو پر = حالت وبهوک، خالی = polling |
 | `WEBHOOK_WORKERS` | ➖ | `4` | worker های پردازش وبهوک (۲–۴) |
 | `BOT_WORKER_THREADS` | ➖ | `4` | نخ‌های هندلر telebot (پاسخ موازی به کاربران) |
-| `SEND_GATE_RATE_PER_SEC` | ➖ | `2.0` | نرخ کل پیام‌سازها (سقف پایهٔ بله ۳/ثانیه) |
-| `SEND_BULK_RATE_PER_SEC` | ➖ | `1.0` | سقف لِین پخش همگانی |
+| `SEND_GATE_RATE_PER_SEC` | ➖ | `2.8` | نرخ کل پیام‌سازها (سقف پایهٔ بله ۳/ثانیه) |
+| `SEND_BULK_RATE_PER_SEC` | ➖ | `2.8` | سقف لِین پخش همگانی |
 | `SEND_INLINE_MAX_WAIT` | ➖ | `10` | حداکثر انتظار یک پاسخ تعاملی (ثانیه) |
 | `SEND_429_MAX_PAUSE` | ➖ | `120` | سقف توقف سراسری پس از ۴۲۹ |
 | `MEM_SOFT_MB` / `MEM_HARD_MB` | ➖ | `320` / `440` | آستانهٔ بهداشت و ری‌استارت محترمانهٔ حافظه |
