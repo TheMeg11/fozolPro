@@ -211,7 +211,7 @@ class VisibilityIn(BaseModel):
 
 
 class ChallengeIn(BaseModel):
-    action: Literal["start", "cancel", "pause", "resume", "edit", "retry_delivery", "adjust_score", "exclude", "cash_paid"]
+    action: Literal["start", "cancel", "pause", "resume", "edit", "retry_delivery", "adjust_score", "exclude", "cash_paid", "registration_toggle", "extend", "finish_now", "test_message"]
     start_time: str = Field(default="00:00", max_length=5)
     start_day: str | None = Field(default=None, max_length=32)
     hours: int | None = Field(default=24, ge=1, le=168)
@@ -232,6 +232,9 @@ class ChallengeIn(BaseModel):
     reason: str = Field(default="", max_length=500)
     note: str = Field(default="", max_length=500)
     refund_message: str = Field(default="", max_length=2500)
+    registration_open: bool | None = None
+    extend_hours: int | None = Field(default=None, ge=1, le=168)
+    message_type: Literal["registration", "start", "winner", "results"] | None = None
 
 
 class ForcedChannelIn(BaseModel):
@@ -606,6 +609,18 @@ def create_app(bot: Any = None) -> FastAPI:
         if body.action == "cancel": return ok(admin_svc.challenge_cancel(actor,body.refund_message))
         if body.action == "pause": return ok(admin_svc.challenge_pause(actor))
         if body.action == "resume": return ok(admin_svc.challenge_resume(actor))
+        if body.action == "registration_toggle":
+            if body.registration_open is None: raise AppError("VALIDATION_ERROR","وضعیت ثبت‌نام را مشخص کنید.",422)
+            return ok(admin_svc.challenge_set_registration(body.run_id or "",body.registration_open,actor))
+        if body.action == "extend":
+            if body.extend_hours is None: raise AppError("VALIDATION_ERROR","مقدار تمدید الزامی است.",422)
+            return ok(admin_svc.challenge_extend(body.run_id or "",body.extend_hours,actor))
+        if body.action == "finish_now": return ok(admin_svc.challenge_finish_now(body.run_id or "",actor))
+        if body.action == "test_message":
+            if not body.message_type: raise AppError("VALIDATION_ERROR","نوع پیام آزمایشی را انتخاب کنید.",422)
+            return ok(admin_svc.challenge_test_message(actor,body.message_type,body.announce_text,body.hours or 24,
+                body.start_time,body.start_day,body.prizes,body.entry_fee_toman or 0,
+                body.min_participants or 0,body.rules_text,body.run_id))
         if body.action == "retry_delivery": return ok(admin_svc.challenge_retry_delivery(body.run_id or "", body.user_id))
         if body.action == "adjust_score":
             if body.user_id is None: raise AppError("VALIDATION_ERROR","شناسهٔ کاربر الزامی است.",422)

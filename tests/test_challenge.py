@@ -20,7 +20,7 @@ import bot_challenge as bot
 import bot_sender
 import settings
 import texts
-from services import admin, bot_settings, challenge, db
+from services import admin, bot_settings, challenge, challenge_ops, db
 from services.common import AppError, TEHRAN
 
 
@@ -69,12 +69,14 @@ class ChallengeTests(unittest.TestCase):
             mark_user_blocked_bot=Mock(),
         )
         self.bindings = patch.multiple(bot, bot=self.bot, db=self.legacy_db, texts=texts,
-                                      TEHRAN_TZ=TEHRAN, ADMIN_ID=999,
+                                      TEHRAN_TZ=TEHRAN, ADMIN_ID=None,
                                       to_persian_digits=str, sanitize_name=str,
                                       ApiTelegramException=type("ApiError", (Exception,), {}), create=True)
         self.bindings.start()
         self.clock = patch.object(admin, "now", return_value=NOW)
         self.clock.start()
+        self.ops_clock = patch.object(challenge_ops, "now", return_value=NOW)
+        self.ops_clock.start()
         self.sleep = patch.object(bot.time, "sleep")
         self.sleep.start()
         DeferredThread.jobs = []
@@ -82,6 +84,7 @@ class ChallengeTests(unittest.TestCase):
     def tearDown(self):
         self.sleep.stop()
         self.clock.stop()
+        self.ops_clock.stop()
         self.bindings.stop()
         db.close_all()
         self.path_patch.stop()
@@ -245,6 +248,16 @@ class ChallengeTests(unittest.TestCase):
         self.assertEqual(job.args[0], self.token())
         self.assertEqual(bot_settings.get("challenge_announce_pending"), "1")
         self.assertTrue(bot_settings.get("challenge_announce_claimed_at"))
+
+    def test_challenge_broadcast_sends_delivery_report_to_superadmin(self):
+        self.start()
+        token=self.token()
+        with patch.object(bot,"ADMIN_ID",999):
+            bot._broadcast_to_all_users("test announcement",challenge_id=token,statuses=("scheduled",))
+        self.assertEqual(self.bot.send_message.call_count,4)
+        report=self.bot.send_message.call_args.args[1]
+        self.assertIn("گزارش تحویل پیام چالش",report)
+        self.assertIn("موفق: 3",report)
 
     def test_challenge_announcement_lists_each_rank_and_reward_on_separate_lines(self):
         self.start(prizes={"1":{"xp":1000,"vip_days":30,"cash_toman":500000},

@@ -21,6 +21,8 @@ class ChallengeOpsTests(unittest.TestCase):
         challenge_ops.ensure_schema()
         self.clock = patch.object(admin, "now", return_value=NOW)
         self.clock.start()
+        self.ops_clock = patch.object(challenge_ops, "now", return_value=NOW)
+        self.ops_clock.start()
         with db.tx() as c:
             c.executemany("INSERT INTO users(user_id,first_name,joined_at) VALUES(?,?,?)", [
                 (11, "A", "2026-12-01T10:00:00+00:00"),
@@ -31,6 +33,7 @@ class ChallengeOpsTests(unittest.TestCase):
 
     def tearDown(self):
         self.clock.stop()
+        self.ops_clock.stop()
         db.close_all()
         self.path_patch.stop()
         self.tmp.cleanup()
@@ -41,6 +44,89 @@ class ChallengeOpsTests(unittest.TestCase):
                 "1": {"xp": 5, "vip_days": 5, "cash_toman": 5},
                 "2": {"xp": 9, "vip_days": 9, "cash_toman": 9},
                 "3": {"xp": 12, "vip_days": 12, "cash_toman": 12}}, actor_id=999)
+
+    def test_registration_can_be_closed_without_pausing_run(self):
+        self.create(0)
+        token=challenge.run_id(challenge.snapshot())
+        admin.challenge_set_registration(token,False,999)
+        self.assertEqual(challenge.snapshot()["challenge_status"],"scheduled")
+        self.assertFalse(challenge_ops.registration_open(token))
+        with self.assertRaises(AppError): challenge_ops.begin_join(11,token)
+        admin.challenge_set_registration(token,True,999)
+        self.assertTrue(challenge_ops.begin_join(11,token)["joined"])
+
+    def test_announcement_placeholders_render_from_latest_configuration(self):
+        text=challenge_ops.render_announcement(
+            "شروع {{start_date}} ساعت {{start_time}} تا {{end_date}} {{duration}}\n{{prizes}}",
+            cfg={"hours":240,"prizes":{"1":{"xp":1000,"vip_days":7,"cash_toman":0}},"entry_fee_toman":0},
+            start_utc="2026-12-05 18:00:00",end_utc="2026-12-15 18:00:00")
+        self.assertIn("۲۰۲۶-۱۲-۰۵ ساعت ۲۱:۳۰ تا ۲۰۲۶-۱۲-۱۵",text)
+        self.assertIn("۲۴۰ ساعت",text)
+        self.assertIn("رتبهٔ اول",text)
+        self.assertIn("۱۰۰۰ XP",text)
+
+    def test_test_announcement_is_sent_to_superadmin_with_current_template_values(self):
+        self.create(0)
+        token=challenge.run_id(challenge.snapshot())
+        template="چالش در {{start_date}} ساعت {{start_time}}؛ جایزه {{prizes}}"
+        with patch.object(admin.settings,"ADMIN_ID",999), patch.object(admin.bale_api,"send_message") as send:
+            result=admin.challenge_test_message(999,"registration",template,24,"21:30","2026-12-05",
+                {"1":{"xp":1000,"vip_days":7,"cash_toman":0}},0,0,"",token)
+        self.assertTrue(result["sent"])
+        sent_text=send.call_args.args[1]
+        self.assertNotIn("{{start_time}}",sent_text)
+        self.assertIn("۲۱:۳۰",sent_text)
+        self.assertIn("رتبهٔ اول",sent_text)
+
+    def test_lifecycle_and_payment_alerts_are_sent_once(self):
+        self.create(100,minimum=10)
+        token=challenge.run_id(challenge.snapshot())
+        start=NOW+__import__('datetime').timedelta(minutes=10)
+        end=start+__import__('datetime').timedelta(hours=24)
+        bot_settings.set_value("challenge_start_utc",start.strftime("%Y-%m-%d %H:%M:%S"))
+        bot_settings.set_value("challenge_end_utc",end.strftime("%Y-%m-%d %H:%M:%S"))
+        for uid in range(5):
+            db.execute("INSERT INTO challenge_payments(challenge_id,user_id,payload,amount_toman,status,created_at) VALUES(?,?,?,?,?,?)",
+                (token,100+uid,f"alert-{uid}",100,"pending",NOW.isoformat()))
+        class ImmediateThread:
+            def __init__(self,target,args=(),**kwargs): self.target,self.args=target,args
+            def start(self): self.target(*self.args)
+        with (patch.object(admin.settings,"ADMIN_ID",999),
+              patch.object(admin,"_send_challenge_admin_message") as notify,
+              patch.object(admin.threading,"Thread",ImmediateThread)):
+            admin.challenge_alerts(token,challenge.snapshot())
+            first=notify.call_count
+            admin.challenge_alerts(token,challenge.snapshot())
+        self.assertGreaterEqual(first,3)
+        self.assertEqual(notify.call_count,first)
+
+    def test_finish_now_closes_registration_and_queues_settlement(self):
+        self.create(0)
+        token=challenge.run_id(challenge.snapshot())
+        challenge.transition(token,"scheduled","active")
+        with patch.object(admin.threading,"Thread") as worker:
+            result=admin.challenge_finish_now(token,999)
+        self.assertEqual(result["status"],"finishing")
+        self.assertFalse(challenge_ops.registration_open(token))
+        self.assertTrue(worker.return_value.start.called)
+        with admin._CHALLENGE_FINISH_LOCK: admin._CHALLENGE_FINISH_JOBS.discard(token)
+
+    def test_finish_now_requires_pending_payments_to_be_resolved(self):
+        self.create(100)
+        token=challenge.run_id(challenge.snapshot())
+        challenge.transition(token,"scheduled","active")
+        challenge_ops.begin_join(11,token)
+        with self.assertRaises(AppError): admin.challenge_finish_now(token,999)
+
+    def test_extend_updates_end_time_and_audits_actor(self):
+        self.create(0)
+        token=challenge.run_id(challenge.snapshot())
+        challenge.transition(token,"scheduled","active")
+        before=challenge.snapshot()["challenge_end_utc"]
+        result=admin.challenge_extend(token,3,999)
+        self.assertNotEqual(result["end_utc"],before)
+        self.assertEqual(result["config"]["hours"],27)
+        self.assertEqual(challenge_ops.audit(token,10)[0]["action"],"challenge_extended")
 
     def test_paid_entry_requires_success_and_is_idempotent(self):
         self.create(2500)

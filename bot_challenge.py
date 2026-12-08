@@ -45,32 +45,54 @@ def _broadcast_to_all_users(text, markup=None, challenge_id=None, statuses=("sch
     def allowed():
         return challenge_id is None or challenge.is_current(challenge_id, statuses)
 
-    sent = 0
-    delivery_kind="broadcast-"+hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16]
+    sent = failed = skipped = 0
+    started_at=time.monotonic()
+    targets=db.get_broadcast_targets()
+    total=len(targets)
+    if challenge_id is not None:
+        if "شروع رسمی شمارش" in str(text): delivery_kind="official-start"
+        elif "نتایج نهایی چالش" in str(text): delivery_kind="final-results"
+        elif "حدنصاب" in str(text) and "لغو شد" in str(text): delivery_kind="minimum-cancel"
+        else: delivery_kind="registration-announcement"
+    else:
+        delivery_kind="broadcast-"+hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16]
     with bot_sender.priority(bot_sender.BULK), bot_sender.send_guard(allowed):
-        for uid in db.get_broadcast_targets():
-            if not allowed(): break
+        for index,uid in enumerate(targets):
+            if not allowed():
+                skipped=total-index
+                break
             did=None
             try:
                 if challenge_id is not None:
                     from services import challenge_ops
                     did=challenge_ops.register_delivery(challenge_id,int(uid),delivery_kind,str(text))
                     delivery_row=challenge_ops.delivery(did)
-                    if delivery_row and delivery_row["status"]=="sent": continue
+                    if delivery_row and delivery_row["status"]=="sent":
+                        skipped+=1
+                        continue
                 bot.send_message(uid, text, reply_markup=markup)
                 sent += 1
                 if did is not None: challenge_ops.delivery_result(did,True)
             except bot_sender.SendCancelled:
                 if did is not None: challenge_ops.delivery_result(did,False,"challenge phase changed or cancelled")
+                skipped+=total-index
                 break
             except ApiTelegramException as e:
+                failed+=1
                 if did is not None: challenge_ops.delivery_result(did,False,str(e))
                 if e.error_code == 403:
                     try: db.mark_user_blocked_bot(uid)
                     except Exception: pass
             except Exception as e:
+                failed+=1
                 if did is not None: challenge_ops.delivery_result(did,False,str(e))
-            time.sleep(0.05)
+    elapsed=max(0.0,time.monotonic()-started_at)
+    if challenge_id is not None and ADMIN_ID:
+        report=(f"📨 گزارش تحویل پیام چالش\nنوع پیام: {delivery_kind}\nشناسه: {challenge_id}\n"
+                f"👥 کل: {total} | ✅ موفق: {sent} | ⚠️ ناموفق: {failed} | ⏭️ ناتمام: {skipped}\n"
+                f"⏱ زمان: {elapsed:.1f} ثانیه | میانگین: {(sent+failed)/elapsed if elapsed else 0:.2f} پیام/ثانیه")
+        try: bot.send_message(ADMIN_ID,report)
+        except Exception: logger.exception("challenge delivery report failed for %s",challenge_id)
     return sent
 
 
@@ -289,38 +311,24 @@ def _challenge_finish_and_settle(challenge_id=None):
     cfg=challenge_ops.config(token)
     ranked=challenge_ops.calculate_awards(token)
     awards=challenge_ops.create_awards(token,ranked,cfg.get("prizes",{}))
-    grouped={1:[],2:[],3:[]}
     award_map={int(a["user_id"]):a for a in awards}
+    winner_sent=winner_failed=0; result_winners=[]
     for rank,row in ranked:
         a=award_map.get(int(row["owner_id"]))
-        if a: grouped[rank].append((row,a))
-    lines=[]
-    for rank in (1,2,3):
-        icon={1:"🥇",2:"🥈",3:"🥉"}[rank]
-        for row,a in grouped[rank]:
-            prize=[]
-            if a["xp"]: prize.append(f"{to_persian_digits(a['xp'])} XP")
-            if a["vip_days"]: prize.append(f"{to_persian_digits(a['vip_days'])} روز VIP")
-            if a["cash_toman"]: prize.append(f"پاکت { _challenge_money_fa(a['cash_toman']) } تومان (در انتظار تسویهٔ دستی)")
-            name=sanitize_name((row.get("first_name") or "بی‌نام"))
-            shown=escape_md(name) if 'escape_md' in globals() else name
-            lines.append(f"{icon} *{shown}* — {to_persian_digits(row['score'])} فضول")
-            lines.extend(f"   • {item}" for item in prize) if prize else lines.append("   • بدون جایزهٔ تنظیم‌شده")
-            personal=(f"🏆 *تبریک! شما در چالش فضول‌گیر برتر رتبهٔ {to_persian_digits(rank)} را کسب کردید!*\n\n"
-                      f"🎯 امتیاز نهایی: *{to_persian_digits(row['score'])} فضول جدید*\n")
-            if a["xp"]: personal+=f"✨ {to_persian_digits(a['xp'])} XP به حساب شما اضافه شد.\n"
-            if a["vip_days"]: personal+=f"👑 {to_persian_digits(a['vip_days'])} روز VIP برای شما فعال شد.\n"
-            if a["cash_toman"]: personal+=f"🧧 پاکت { _challenge_money_fa(a['cash_toman']) } تومان ثبت شد و در انتظار تسویهٔ سوپرادمین است.\n"
-            personal+="\n💛 از رقابت جذابت ممنونیم؛ منتظر رویدادهای بعدی باش!"
-            delivery_id=challenge_ops.register_delivery(token,int(row["owner_id"]),"winner-result",personal)
-            challenge_ops.send_delivery(delivery_id)
-    if lines:
-        announce=("🏁 *نتایج نهایی چالش فضول‌گیر برتر* 🏆\n\n"+
-                  "\n".join(lines)+"\n\n🎉 به همهٔ برندگان تبریک می‌گوییم و از تمام کارآگاهان شرکت‌کننده ممنونیم!")
-    else:
-        announce=("🏁 *چالش فضول‌گیر برتر به پایان رسید*\n\n"
-                  "این دوره امتیاز واجد شرایطی ثبت نشد؛ جایزه‌ای تسویه نگردید.\n"
-                  "💛 از همراهی شما ممنونیم؛ برای رقابت بعدی آماده باشید!")
+        if not a: continue
+        name=sanitize_name((row.get("first_name") or "بی‌نام"))
+        shown=escape_md(name) if 'escape_md' in globals() else name
+        result_winners.append({"rank":rank,"name":shown,"score":row["score"],"prize":a})
+        personal=challenge_ops.winner_announcement(rank,shown,row["score"],a)
+        delivery_id=challenge_ops.register_delivery(token,int(row["owner_id"]),"winner-result",personal)
+        if challenge_ops.send_delivery(delivery_id): winner_sent+=1
+        else: winner_failed+=1
+    if ADMIN_ID:
+        try:
+            bot.send_message(ADMIN_ID,(f"🏅 گزارش پیام برندگان چالش {token}\n"
+                f"✅ تحویل‌شده: {winner_sent} | ⚠️ ناموفق: {winner_failed} | کل برنده‌ها: {winner_sent+winner_failed}"))
+        except Exception: logger.exception("winner delivery summary failed for %s",token)
+    announce=challenge_ops.results_announcement(result_winners)
     challenge_ops.save_result(token,{"winners":[{"rank":r,"user_id":int(row["owner_id"]),"score":row["score"],**award_map.get(int(row["owner_id"]),{})} for r,row in ranked],"finished_at":_challenge_utcnow().isoformat()})
     _broadcast_to_all_users(announce,challenge_id=token,statuses=("active",))
     challenge.transition(token,"active","finished")
@@ -328,8 +336,13 @@ def _challenge_finish_and_settle(challenge_id=None):
 
 def _challenge_registration_markup():
     try:
+        from services import challenge_ops
+        token=challenge.run_id(challenge.snapshot())
+        is_open=challenge_ops.registration_open(token) if token else True
         m=types.InlineKeyboardMarkup(row_width=1)
-        m.add(types.InlineKeyboardButton("📝 مشاهدهٔ شرایط و ثبت‌نام در چالش",callback_data="challenge_join",style="primary"))
+        target="challenge_join" if is_open else "challenge_info"
+        label="📝 مشاهدهٔ شرایط و ثبت‌نام در چالش" if is_open else "🏆 مشاهدهٔ وضعیت چالش"
+        m.add(types.InlineKeyboardButton(label,callback_data=target,style="primary"))
         return m
     except Exception: return None
 
@@ -345,11 +358,20 @@ def _challenge_tick():
     """Recoverable lifecycle tick; announcement and settlement use expiring leases."""
     state=challenge.snapshot(); token=challenge.run_id(state)
     status=state.get("challenge_status",""); now_s=_challenge_utcnow().strftime(_CHAL_FMT)
+    if token and status in ("scheduled","active"):
+        try:
+            from services import admin as challenge_admin
+            challenge_admin.challenge_alerts(token,state)
+        except Exception:
+            logger.exception("challenge admin alert check failed")
     if status in ("scheduled","active") and state.get("challenge_announce_pending")=="1" and challenge.claim_announcement(token):
+        from services import challenge_ops
+        cfg=challenge_ops.config(token)
         custom=(state.get("challenge_announce_text","") or "").strip()
-        if not custom:
-            from services import challenge_ops
-            cfg=challenge_ops.config(token); prizes=cfg.get("prizes",{}); prize_lines=[]
+        if custom:
+            custom=challenge_ops.render_announcement(custom,token,cfg,state.get("challenge_start_utc"),state.get("challenge_end_utc"))
+        else:
+            prizes=cfg.get("prizes",{}); prize_lines=[]
             labels={1:"🥇",2:"🥈",3:"🥉"}
             rank_names={1:"رتبهٔ اول",2:"رتبهٔ دوم",3:"رتبهٔ سوم"}
             for rank in (1,2,3):
@@ -386,9 +408,8 @@ def _challenge_tick():
                 challenge_admin.challenge_auto_cancel_minimum(token,shortfall["participants"],shortfall["minimum"])
                 return
         if start and now_s>=start and challenge.transition(token,"scheduled","active"):
-            announce=("🚦 *شروع رسمی شمارش چالش!* 🏁\n\n"
-                      f"⏱️ رقابت {to_persian_digits(state.get('challenge_hours',24))} ساعت ادامه دارد.\n"
-                      "📊 وضعیت زنده را با دکمهٔ چالش در منوی ربات دنبال کنید. موفق باشید! 💪")
+            from services import challenge_ops
+            announce=challenge_ops.start_announcement(int(state.get("challenge_hours",24)))
             threading.Thread(target=_broadcast_to_all_users,args=(announce,_challenge_registration_markup()),
                 kwargs={"challenge_id":token,"statuses":("active",)},daemon=True).start()
             logger.info("challenge counting started")

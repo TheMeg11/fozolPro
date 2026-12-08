@@ -528,8 +528,8 @@ def challenge_view() -> dict:
         out["awards"] = challenge_ops.awards(token)
         out["audit"] = challenge_ops.audit(token,50)
         out["fraud"] = challenge_ops.fraud_report(token)
-        out["deliveries"] = {"failed": len(challenge_ops.deliveries(token, "failed", 1000)),
-                             "pending": len(challenge_ops.deliveries(token, "pending", 1000))}
+        out["deliveries"] = challenge_ops.delivery_counts(token)
+        out["registration_open"] = challenge_ops.registration_open(token)
     if win:
         out["start_utc"], out["end_utc"] = win
         try:
@@ -601,6 +601,7 @@ def challenge_start(hours: int, reward_days: int = 0, reward_type: str = "vip",
     start_s, end_s, start_teh, _ = challenge.window(now(), hours, start_time, start_day=day_arg)
     config = {"entry_fee_toman": int(entry_fee_toman), "min_participants": int(min_participants), "eligibility": eligibility, "new_user_days": int(new_user_days),
               "eligible_user_ids": ids, "prizes": reward_map, "tie_rule": "split_each_rank", "rules_text": rules,
+              "registration_open": True,
               "announce_text": announce, "start_utc": start_s, "end_utc": end_s, "start_time": start_time,
               "start_day": day_arg or start_teh.date().isoformat(), "hours": int(hours)}
     challenge.schedule({"challenge_start_utc": start_s, "challenge_end_utc": end_s,
@@ -699,6 +700,151 @@ def challenge_edit(run_id: str, start_time: str, start_day: str | None, hours: i
     bot_settings.set_value("challenge_settlement_id","")
     challenge_ops._audit(run_id,actor_id,"challenge_edited",details={"start_utc":start_s,"end_utc":end_s,"hours":hh})
     return challenge_view()
+
+
+def challenge_set_registration(run_id: str, is_open: bool, actor_id: int) -> dict:
+    state=challenge.snapshot()
+    if challenge.run_id(state)!=run_id or state.get("challenge_status") not in ("scheduled","active","paused"):
+        raise AppError("CHALLENGE_STATE","ثبت‌نام فقط برای چالش زمان‌بندی‌شده یا در حال اجرا قابل تغییر است.",409)
+    cfg=challenge_ops.config(run_id)
+    cfg["registration_open"]=bool(is_open)
+    db.execute("UPDATE challenge_runs SET config_json=? WHERE challenge_id=?",(json.dumps(cfg,ensure_ascii=False),run_id))
+    challenge_ops._audit(run_id,actor_id,"registration_opened" if is_open else "registration_closed",details={"registration_open":bool(is_open)})
+    return challenge_view()
+
+
+def challenge_extend(run_id: str, hours: int, actor_id: int) -> dict:
+    from datetime import datetime, timedelta, timezone
+    state=challenge.snapshot()
+    if challenge.run_id(state)!=run_id or state.get("challenge_status") not in ("active","paused"):
+        raise AppError("CHALLENGE_STATE","تمدید فقط برای چالش در حال اجرا یا مکث‌شده ممکن است.",409)
+    hours=int(hours)
+    if not 1<=hours<=168: raise AppError("VALIDATION_ERROR","تمدید باید بین ۱ تا ۱۶۸ ساعت باشد.",422)
+    end=state.get("challenge_end_utc","")
+    try: new_end=(datetime.strptime(end,"%Y-%m-%d %H:%M:%S")+timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError: raise AppError("CHALLENGE_STATE","زمان پایان چالش معتبر نیست.",409)
+    cfg=challenge_ops.config(run_id); cfg["end_utc"]=new_end
+    cfg["hours"]=int(cfg.get("hours",state.get("challenge_hours",24)) or 24)+hours
+    with db.tx() as c:
+        c.execute("UPDATE settings SET value=? WHERE key='challenge_end_utc'",(new_end,))
+        c.execute("UPDATE settings SET value=? WHERE key='challenge_hours'",(str(cfg["hours"]),))
+        c.execute("UPDATE challenge_runs SET config_json=? WHERE challenge_id=?",(json.dumps(cfg,ensure_ascii=False),run_id))
+        c.execute("INSERT INTO challenge_audit(challenge_id,actor_id,action,details,created_at) VALUES(?,?,?,?,?)",
+                  (run_id,int(actor_id),"challenge_extended",json.dumps({"hours_added":hours,"end_utc":new_end},ensure_ascii=False),iso()))
+    return challenge_view()
+
+
+_CHALLENGE_FINISH_LOCK=threading.Lock()
+_CHALLENGE_FINISH_JOBS:set[str]=set()
+
+
+def _finish_challenge_worker(run_id: str) -> None:
+    try:
+        from bot_challenge import _challenge_finish_and_settle
+        result=_challenge_finish_and_settle(run_id)
+        if not result: log.info("challenge %s finish-now worker found settlement already claimed",run_id)
+    except Exception:
+        log.exception("manual challenge finish failed for %s",run_id)
+        try: challenge_ops._audit(run_id,0,"finish_now_failed")
+        except Exception: pass
+    finally:
+        with _CHALLENGE_FINISH_LOCK: _CHALLENGE_FINISH_JOBS.discard(run_id)
+
+
+def challenge_finish_now(run_id: str, actor_id: int) -> dict:
+    state=challenge.snapshot()
+    if challenge.run_id(state)!=run_id or state.get("challenge_status")!="active":
+        raise AppError("CHALLENGE_STATE","پایان فوری فقط برای چالش فعال ممکن است.",409)
+    pending=int(db.scalar("SELECT COUNT(*) FROM challenge_payments WHERE challenge_id=? AND status='pending'",(run_id,),0) or 0)
+    if pending:
+        raise AppError("PENDING_PAYMENTS","پیش از پایان فوری، پرداخت‌های در انتظار را تعیین تکلیف کنید.",409,{"pending":pending})
+    cfg=challenge_ops.config(run_id); cfg["registration_open"]=False
+    db.execute("UPDATE challenge_runs SET config_json=? WHERE challenge_id=?",(json.dumps(cfg,ensure_ascii=False),run_id))
+    challenge_ops._audit(run_id,actor_id,"registration_closed_for_finish",details={"registration_open":False})
+    with _CHALLENGE_FINISH_LOCK:
+        if run_id in _CHALLENGE_FINISH_JOBS:
+            raise AppError("BUSY","پایان چالش از قبل در صف اجراست.",409)
+        _CHALLENGE_FINISH_JOBS.add(run_id)
+    challenge_ops._audit(run_id,actor_id,"finish_now_requested")
+    threading.Thread(target=_finish_challenge_worker,args=(run_id,),name=f"challenge-finish-{run_id[:8]}",daemon=True).start()
+    return {"status":"finishing","run_id":run_id}
+
+
+def challenge_test_message(actor_id: int, message_type: str, announce_text: str = "", hours: int = 24,
+                           start_time: str = "00:00", start_day: str | None = None,
+                           prizes: dict | None = None, entry_fee_toman: int = 0,
+                           min_participants: int = 0, rules_text: str = "", run_id: str | None = None) -> dict:
+    if not settings.ADMIN_ID: raise AppError("ADMIN_NOT_CONFIGURED","ADMIN_ID تنظیم نشده است.",503)
+    from services import challenge_ops
+    cfg=challenge_ops.config(run_id) if run_id else {}
+    start_time=challenge.normalize_start_time(start_time or cfg.get("start_time","00:00"))
+    day=challenge.normalize_start_day(start_day or cfg.get("start_day") or "1",now())
+    start_s,end_s,_,_=challenge.window(now(),hours,start_time,start_day=day)
+    cfg.update({"hours":int(hours),"start_time":start_time,"start_day":day,"start_utc":start_s,"end_utc":end_s,
+                "entry_fee_toman":int(entry_fee_toman if entry_fee_toman is not None else cfg.get("entry_fee_toman",0) or 0),
+                "min_participants":int(min_participants if min_participants is not None else cfg.get("min_participants",0) or 0),
+                "rules_text":rules_text if rules_text is not None else cfg.get("rules_text","")})
+    if prizes is not None: cfg["prizes"]=prizes
+    if message_type=="registration":
+        template=announce_text or cfg.get("announce_text","") or challenge_ops.default_announcement_template()
+        text=challenge_ops.render_announcement(template,run_id,cfg)
+    elif message_type=="start": text=challenge_ops.start_announcement(int(cfg.get("hours",hours)))
+    elif message_type=="winner":
+        prize=(cfg.get("prizes") or {}).get("1",{})
+        text=challenge_ops.winner_announcement(1,"نمونهٔ برنده",123,prize)
+    elif message_type=="results":
+        prize=(cfg.get("prizes") or {}).get("1",{})
+        text=challenge_ops.results_announcement([{"rank":1,"name":"نمونهٔ برنده","score":123,"prize":prize}])
+    else: raise AppError("VALIDATION_ERROR","نوع پیام آزمایشی نامعتبر است.",422)
+    try:
+        bale_api.send_message(settings.ADMIN_ID,text,level=bot_sender.NORMAL,parse_mode="Markdown")
+    except Exception as exc:
+        if run_id: challenge_ops._audit(run_id,actor_id,"test_message_failed",details={"type":message_type,"error":str(exc)[:200]})
+        raise AppError("DELIVERY_FAILED","ارسال آزمایشی به سوپرادمین ناموفق بود.",502) from exc
+    if run_id: challenge_ops._audit(run_id,actor_id,"test_message_sent",details={"type":message_type})
+    return {"sent":True,"message_type":message_type,"recipient":settings.ADMIN_ID}
+
+
+def challenge_alerts(run_id: str, state: dict) -> None:
+    """Emit de-duplicated lifecycle/payment alerts to the superadmin."""
+    from datetime import datetime, timezone
+    if not settings.ADMIN_ID: return
+    status=state.get("challenge_status")
+    try:
+        start=datetime.strptime(state.get("challenge_start_utc", ""),"%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        end=datetime.strptime(state.get("challenge_end_utc", ""),"%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError: return
+    current=now(); joined=challenge_ops.joined_count(run_id)
+    cfg=challenge_ops.config(run_id); minimum=int(cfg.get("min_participants",0) or 0)
+    pending=int(db.scalar("SELECT COUNT(*) FROM challenge_payments WHERE challenge_id=? AND status='pending'",(run_id,),0) or 0)
+    candidates=[]
+    def near(label,target,remaining):
+        windows=((86400,3600,"۲۴ ساعت"),(3600,900,"یک ساعت"),(900,0,"۱۵ دقیقه"))
+        for upper,lower,label_fa in windows:
+            if lower<remaining<=upper:
+                key=f"{label}_{target.strftime('%Y%m%d%H%M')}_{upper}"
+                if challenge_ops.claim_alert(run_id,key):
+                    word="شروع" if label=="starts" else "پایان"
+                    candidates.append(f"⏰ زمان {word} چالش در کمتر از {label_fa} فرا می‌رسد.\nزمان: {target.astimezone(TEHRAN).strftime('%Y-%m-%d %H:%M')} تهران")
+                break
+    if status=="scheduled":
+        left=(start-current).total_seconds(); near("starts",start,left)
+        if minimum and joined<minimum and 0<left<=3600 and challenge_ops.claim_alert(run_id,"minimum_shortfall"):
+            candidates.append(f"⚠️ حدنصاب چالش نزدیک شروع هنوز تکمیل نشده است: {joined}/{minimum} ثبت‌نام قطعی.")
+        if pending>=5 and 0<left<=86400 and challenge_ops.claim_alert(run_id,"pending_payments"):
+            candidates.append(f"💳 {pending} پرداخت چالش در انتظار تأیید است؛ نزدیک زمان شروع بازبینی کنید.")
+    elif status=="active":
+        near("ends",end,(end-current).total_seconds())
+        if pending>=5 and challenge_ops.claim_alert(run_id,"pending_payments"):
+            candidates.append(f"💳 {pending} پرداخت چالش در انتظار تأیید است.")
+    for msg in candidates:
+        challenge_ops._audit(run_id,0,"admin_alert_sent",details={"text":msg})
+        threading.Thread(target=_send_challenge_admin_message,args=(msg,),daemon=True).start()
+
+
+def _send_challenge_admin_message(text: str) -> None:
+    try: bale_api.send_message(settings.ADMIN_ID,text,level=bot_sender.NORMAL)
+    except Exception: log.exception("could not send challenge alert to superadmin")
 
 
 def challenge_pause(actor_id: int) -> dict:
