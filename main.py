@@ -1622,38 +1622,55 @@ def get_broadcast_parse_mode():
     with broadcast_lock:
         return broadcast_parse_mode
 
+BROADCAST_BOT_ACTIONS = {
+    "my_link_show": "نمایش تلهٔ من",
+    "snooplist_page_1": "لیست فضول‌ها",
+    "my_traps": "تله‌های من",
+    "trap_analytics": "آنالیز تله",
+    "my_info": "اطلاعات من",
+    "my_stats": "آمار من",
+    "leaderboard": "جدول برترین‌ها",
+    "rewards_menu": "پاداش‌ها",
+    "challenge_info": "چالش فضول‌گیر برتر",
+    "help": "راهنما",
+    "main_menu": "خانه",
+}
+
+
 def parse_button_definitions(text):
-    """تبدیل متن تعریف دکمه‌ها به InlineKeyboardMarkup.
-    فرمت هر خط:  text|url
-    چند خط = چند دکمه (هر کدام در یک ردیف جدا).
-    برمی‌گرداند: (True, InlineKeyboardMarkup) یا (False, error_message)
+    """Parse safe URL buttons and a small allowlist of in-bot callback buttons.
+
+    Formats (one button per line): `label|https://...` or `label|bot:my_link_show`.
+    Arbitrary callbacks are deliberately rejected; only public user-facing actions
+    in BROADCAST_BOT_ACTIONS can be broadcast to all users.
     """
-    lines = [ln.strip() for ln in text.split('\n') if ln.strip()]
+    lines=[ln.strip() for ln in text.split("\n") if ln.strip()]
     if not lines:
-        return (False, "❌ هیچ خطی پیدا نشد.\n\nفرمت صحیح:\n`متن دکمه|https://example.com`\n`متن دکمه ۲|https://example2.com`")
-
-    buttons = []
-    for i, line in enumerate(lines, 1):
-        if '|' not in line:
-            return (False, f"❌ خط {to_persian_digits(i)}: جداکننده `|` پیدا نشد.\n\nفرمت: `متن دکمه|https://example.com`")
-        parts = line.split('|', 1)
-        btn_text = parts[0].strip()
-        btn_url = parts[1].strip()
-        if not btn_text:
-            return (False, f"❌ خط {to_persian_digits(i)}: متن دکمه خالی است.")
-        if not btn_url:
-            return (False, f"❌ خط {to_persian_digits(i)}: URL دکمه خالی است.")
-        if not (btn_url.startswith('http://') or btn_url.startswith('https://')):
-            return (False, f"❌ خط {to_persian_digits(i)}: URL باید با `http://` یا `https://` شروع شود.\nدریافت شد: `{escape_md(btn_url)}`")
-        buttons.append(types.InlineKeyboardButton(btn_text, url=btn_url))
-
-    if not buttons:
-        return (False, "❌ هیچ دکمه معتبری ساخته نشد.")
-
-    # هر دکمه در یک ردیف جدا (row_width=1)
-    markup = types.InlineKeyboardMarkup(row_width=1)
+        return (False,"❌ دکمه‌ای تعریف نشده است. نمونه: `تلهٔ من|bot:my_link_show` یا `سایت|https://example.com`")
+    if len(lines)>20:
+        return (False,"❌ حداکثر ۲۰ دکمه قابل افزودن است.")
+    buttons=[]
+    for i,line in enumerate(lines,1):
+        if "|" not in line:
+            return (False,f"❌ خط {to_persian_digits(i)}: جداکنندهٔ `|` پیدا نشد.")
+        btn_text,target=(part.strip() for part in line.split("|",1))
+        if not btn_text: return (False,f"❌ خط {to_persian_digits(i)}: متن دکمه خالی است.")
+        if len(btn_text)>64: return (False,f"❌ خط {to_persian_digits(i)}: متن دکمه حداکثر ۶۴ نویسه باشد.")
+        if target.startswith("bot:"):
+            action=target[4:].strip()
+            if action not in BROADCAST_BOT_ACTIONS:
+                options="، ".join(sorted(BROADCAST_BOT_ACTIONS))
+                return (False,f"❌ عملیات ربات مجاز نیست. از یکی از این شناسه‌ها استفاده کنید: `{options}`")
+            if len(action.encode("utf-8"))>64:
+                return (False,"❌ شناسهٔ callback بیش از حد طولانی است.")
+            buttons.append(types.InlineKeyboardButton(btn_text,callback_data=action))
+        elif target.startswith(("http://","https://")):
+            buttons.append(types.InlineKeyboardButton(btn_text,url=target))
+        else:
+            return (False,f"❌ خط {to_persian_digits(i)}: مقصد باید URL با http(s) یا `bot:<action>` مجاز باشد.")
+    markup=types.InlineKeyboardMarkup(row_width=1)
     markup.add(*buttons)
-    return (True, markup)
+    return (True,markup)
 
 def broadcast_preview_keyboard(total_users):
     """کیبورد معمولی پیش‌نمایش پخش همگانی با دکمه‌های کنترلی.
@@ -4878,16 +4895,16 @@ def _text_handler_inner(message):
             set_broadcast_awaiting_buttons(True)
             instructions = (
                 "🔘 *افزودن دکمه اینلاین*\n\n"
-                "دکمه‌ها را با فرمت زیر بفرستید — هر خط یک دکمه:\n\n"
-                "`متن دکمه ۱|https://example.com`\n"
-                "`متن دکمه ۲|https://example2.com`\n\n"
-                "• جداکننده: کاراکتر `|`\n"
-                "• URL باید با `http://` یا `https://` شروع شود\n"
-                "• هر خط یک دکمه (هر کدام در یک ردیف جدا نمایش داده می‌شود)\n\n"
-                "مثال:\n"
-                "`سایت ما|https://example.com`\n"
-                "`کانال ما|https://t.me/mychannel`\n"
-                "`گروه ما|https://t.me/mygroup`"
+                "هر خط یک دکمه است. مقصد می‌تواند لینک یا یک عملیات امن داخل ربات باشد:\n\n"
+                "`متن دکمه|https://example.com`\n"
+                "`متن دکمه|bot:my_link_show`\n\n"
+                "نمونهٔ ترکیبی:\n"
+                "`🔍 تلهٔ من|bot:my_link_show`\n"
+                "`📋 لیست فضول‌ها|bot:snooplist_page_1`\n"
+                "`🌐 سایت ما|https://example.com`\n"
+                "`🏠 خانه|bot:main_menu`\n\n"
+                "• حداکثر ۲۰ دکمه؛ هر دکمه در یک ردیف\n"
+                "• عملیات `bot:` فقط از فهرست مجاز پذیرفته می‌شود؛ شناسه‌های دیگر مسدودند."
             )
             bot.send_message(chat_id, instructions,
                 reply_markup=types.ReplyKeyboardMarkup(
@@ -8112,18 +8129,20 @@ def _callback_handler_impl(call):
                 fee=int(cfg.get("entry_fee_toman",0) or 0)
                 min_required=int(cfg.get("min_participants",0) or 0); min_label=f"{to_persian_digits(min_required)} نفر" if min_required else "بدون حداقل"
                 prizes=cfg.get("prizes",{})
-                prize_lines=[]
+                prize_lines=[]; rank_names={1:"رتبهٔ اول",2:"رتبهٔ دوم",3:"رتبهٔ سوم"}
                 for rank,icon in ((1,"🥇"),(2,"🥈"),(3,"🥉")):
                     pr=prizes.get(str(rank),{}); bits=[]
-                    if pr.get("xp"): bits.append(f"{to_persian_digits(pr['xp'])} XP")
-                    if pr.get("vip_days"): bits.append(f"{to_persian_digits(pr['vip_days'])} روز VIP")
-                    if pr.get("cash_toman"): bits.append(f"پاکت {to_persian_int(pr['cash_toman'])} تومان")
-                    if bits: prize_lines.append(icon+" "+"، ".join(bits))
+                    if pr.get("xp"): bits.append(f"✨ {to_persian_digits(pr['xp'])} XP")
+                    if pr.get("vip_days"): bits.append(f"👑 {to_persian_digits(pr['vip_days'])} روز VIP")
+                    if pr.get("cash_toman"): bits.append(f"🧧 پاکت {to_persian_int(pr['cash_toman'])} تومان")
+                    if bits:
+                        prize_lines.append(f"{icon} *{rank_names[rank]}:*")
+                        prize_lines.extend("  "+bit for bit in bits)
                 body=("🕵️ *ورود به چالش فضول‌گیر برتر* 🏆\n\n"
                     f"⏳ مدت رقابت: *{to_persian_digits(cfg.get('hours',24))} ساعت*\n"
                     f"🎟️ هزینهٔ ورود: *{'رایگان' if fee==0 else to_persian_int(fee)+' تومان'}*\n"
                     f"👥 حداقل لازم برای آغاز: *{min_label}*\n"
-                    f"🎁 جوایز: {(' | '.join(prize_lines) if prize_lines else 'برای این دوره جایزه‌ای تنظیم نشده')}\n\n"
+                    "🎁 *جوایز هر رتبه:*\n"+("\n".join(prize_lines) if prize_lines else "برای این دوره جایزه‌ای تنظیم نشده")+"\n\n"
                     f"📜 قوانین: {cfg.get('rules_text') or 'فقط کلیک‌های جدید و یکتای واجد شرایط پس از ثبت‌نام، در امتیاز شما محاسبه می‌شوند.'}\n\n"
                     + ("✅ شما قبلاً ثبت‌نام کرده‌اید." if entry and entry['status']=='joined' else ("⛔ "+why if not ok_join else "با انتخاب «تأیید و ورود»، قوانین بالا را می‌پذیری.")))
                 m=types.InlineKeyboardMarkup(row_width=1)
