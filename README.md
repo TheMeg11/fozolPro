@@ -50,24 +50,24 @@ WEBHOOK_URL=
 WEBHOOK_SECRET=
 WEBHOOK_WORKERS=4
 
-# --- ارسال و محدودیت بله (v5.1) ---
+# --- ارسال و محدودیت بله (v6.0) ---
 SEND_GATE_RATE_PER_SEC=2.8
 SEND_GATE_BURST=3
-SEND_BULK_RATE_PER_SEC=2.8
+SEND_BULK_RATE_PER_SEC=12
 SEND_GATE_EDIT_RATE_PER_SEC=4
 SEND_GATE_EDIT_BURST=4
 SEND_GATE_PER_CHAT_SEC=1.0
 SEND_INLINE_MAX_WAIT=10
-SEND_BULK_MAX_WAIT=600
+SEND_BULK_MAX_WAIT=900
 SEND_READ_MAX_WAIT=6
 SEND_429_MAX_RETRIES=4
 SEND_429_DEFAULT_WAIT=3
 SEND_429_MAX_PAUSE=120
-SEND_GATE_429_COOLDOWN=60
-SEND_GATE_429_FACTOR=0.75
-SEND_GATE_MIN_FACTOR=0.5
-SEND_GATE_RECOVERY_SEC=30
-SEND_GATE_RECOVERY_STEP=0.1
+SEND_PROBE_WAIT0=120
+SEND_PROBE_WAIT_CAP=600
+SEND_PROBE_TRIAL=30
+SEND_FLOOR_PAUSE=120
+SEND_ROUND_PAUSE=120
 SEND_STATS_LOG_SEC=300
 
 # --- نخ‌ها و پخش همگانی ---
@@ -295,7 +295,10 @@ fozol-pro/
 | `WEBHOOK_WORKERS` | ➖ | `4` | worker های پردازش وبهوک (۲–۴) |
 | `BOT_WORKER_THREADS` | ➖ | `4` | نخ‌های هندلر telebot (پاسخ موازی به کاربران) |
 | `SEND_GATE_RATE_PER_SEC` | ➖ | `2.8` | نرخ کل پیام‌سازها (سقف پایهٔ بله ۳/ثانیه) |
-| `SEND_BULK_RATE_PER_SEC` | ➖ | `2.8` | سقف لِین پخش همگانی |
+| `SEND_BULK_RATE_PER_SEC` | ➖ | `12` | نرخ آغازین/سقف لِین پخش همگانی (با probe تطبیقی) |
+| `SEND_BULK_RATE_MIN` | ➖ | `2` | کف نرخ bulk |
+| `SEND_PROBE_WAIT0` / `SEND_PROBE_TRIAL` | ➖ | `120` / `30` | مکث پیش از probe و مدت اعتبارسنجی |
+| `SEND_BULK_MAX_WAIT` | ➖ | `900` | حداکثر بودجهٔ ارسال bulk (ثانیه) |
 | `SEND_INLINE_MAX_WAIT` | ➖ | `10` | حداکثر انتظار یک پاسخ تعاملی (ثانیه) |
 | `SEND_429_MAX_PAUSE` | ➖ | `120` | سقف توقف سراسری پس از ۴۲۹ |
 | `MEM_SOFT_MB` / `MEM_HARD_MB` | ➖ | `320` / `440` | آستانهٔ بهداشت و ری‌استارت محترمانهٔ حافظه |
