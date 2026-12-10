@@ -162,9 +162,9 @@ class BroadcastIn(BaseModel):
 
 
 class BroadcastSpeedIn(BaseModel):
-    # v5.5: سرعت ارسال قابل تنظیم از پنل ادمین — هر دو زیر سقف نرخ پایهٔ رسمی بله
+    # v6.0: سقف نرخ bulk برابر ۱۲؛ نرخ تعاملی همچنان مستقل است.
     gate_rate_per_sec: float = Field(ge=0.5, le=2.9)
-    bulk_rate_per_sec: float = Field(ge=0.2, le=2.8)
+    bulk_rate_per_sec: float = Field(ge=0.2, le=12.0)
 
 
 class ChatSendIn(BaseModel):

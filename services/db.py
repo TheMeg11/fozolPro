@@ -315,6 +315,14 @@ SCHEMA = [
         total INTEGER DEFAULT 0, sent INTEGER DEFAULT 0, failed INTEGER DEFAULT 0,
         created_at TEXT NOT NULL, finished_at TEXT
     )""",
+    # v6.0: رسید تحویل یکتا برای هر کاربر در هر job.
+    """CREATE TABLE IF NOT EXISTS broadcast_targets (
+        job_id TEXT NOT NULL, user_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER DEFAULT 0,
+        last_error TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY (job_id, user_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_bc_targets_job ON broadcast_targets(job_id, status)",
     """CREATE TABLE IF NOT EXISTS wheel_spins (
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
         prize_type TEXT NOT NULL, amount INTEGER DEFAULT 0, created_at TEXT NOT NULL

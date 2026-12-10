@@ -9,7 +9,6 @@ import sqlite3
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import bot_sender
@@ -19,6 +18,15 @@ from services.common import AppError, TEHRAN, display_name, iso, jalali, now, te
 
 log = logging.getLogger("admin")
 _bc_lock = threading.Lock()
+_bc_job_locks: dict[str, threading.Lock] = {}
+
+
+# v6.0: یک worker برای هر job؛ اجرای هم‌زمان/resume همان job نمی‌تواند دو ارسال انجام دهد.
+def _run_broadcast(job_id: str, ids: list[int] | None, send) -> None:
+    with _bc_lock:
+        job_lock = _bc_job_locks.setdefault(job_id, threading.Lock())
+    with job_lock:
+        _run_broadcast_once(job_id, ids, send)
 
 
 def stats() -> dict:
@@ -245,6 +253,7 @@ def _job_view(j: dict) -> dict:
     return {"id": j["id"], "target": j["target"], "text_preview": j["text"][:80], "status": j["status"], "total": j["total"], "sent": j["sent"], "failed": j["failed"], "created_at": j["created_at"]}
 
 
+# v6.0: ذخیرهٔ queue کامل در همان تراکنش ساخت job، برای resume بدون ارسال مجدد.
 def start_broadcast(text: str, target: str, sender=None) -> dict:
     text = (text or "").strip()
     if len(text) < 3:
@@ -254,76 +263,157 @@ def start_broadcast(text: str, target: str, sender=None) -> dict:
             raise AppError("BUSY", "یک پخش همگانی در حال اجراست؛ صبر کنید تا تمام شود.", 409)
         ids = _targets(target)
         job_id = f"b-{int(time.time())}-{secrets.token_hex(2)}"
-        db.execute("INSERT INTO broadcast_jobs(id, target, text, status, total, created_at) VALUES(?,?,?, 'running', ?, ?)", (job_id, target, text, len(ids), iso()))
-    # v5.3: لِین BULK — قبلاً پخش مینی‌اپ با اولویت پیش‌فرض HIGH می‌رفت و جلوی پاسخ کاربران را می‌گرفت
+        created = iso()
+        with db.tx() as c:
+            c.execute("INSERT INTO broadcast_jobs(id, target, text, status, total, created_at) VALUES(?,?,?, 'running', ?, ?)",
+                      (job_id, target, text, len(ids), created))
+            c.executemany(
+                "INSERT INTO broadcast_targets(job_id,user_id,status,updated_at) VALUES(?,?,'pending',?)",
+                [(job_id, uid, created) for uid in ids],
+            )
+    # v6.0: lane پخش؛ ارسال واقعی فقط در اجرای دستی job انجام می‌شود.
     send = sender or (lambda uid: bale_api.send_message(uid, text, level=bot_sender.BULK))
     threading.Thread(target=_run_broadcast, args=(job_id, ids, send), name=f"broadcast-{job_id}", daemon=True).start()
     return {"job_id": job_id, "total": len(ids)}
 
 
-def _run_broadcast(job_id: str, ids: list[int], send) -> None:
-    """اجرای پخش مقیاس‌پذیر با ۸ worker و پنجرهٔ محدود futures.
-
-    هم‌زمانی بیشتر، تأخیر رفت‌وبرگشت درخواست‌های Bale را بهتر پنهان می‌کند؛
-    نرخ واقعی همچنان فقط با گیت مرکزی، اولویت‌ها و کنترل ۴۲۹ تعیین می‌شود.
-    ارسال‌ها دسته‌های کوچک دارند تا برای ۱۰هزار کاربر صف نامحدود futures نسازیم.
-    """
-    from concurrent.futures import as_completed
-
-    sent = failed = 0
-    lock = threading.Lock()
-    done_cnt = 0
-    total = len(ids)
+def _run_broadcast_once(job_id: str, ids: list[int] | None, send) -> None:
+    """v6.0: سه دور تحویل ترتیبی با رسید یکتا برای هر گیرنده و طبقه‌بندی خطا."""
     started_at = time.monotonic()
+    executed_rounds = 0
+    stable_rates: list[float] = []
+    job = db.row("SELECT text FROM broadcast_jobs WHERE id=?", (job_id,))
+    payload_text = job["text"] if job else ""
 
-    def _send_one(uid: int) -> bool:
-        try:
-            send(uid)
-            return True
-        except Exception:
-            return False
+    def save(uid: int, status: str, error: str | None = None, increment: int = 1) -> None:
+        db.execute(
+            "UPDATE broadcast_targets SET status=?, attempts=COALESCE(attempts,0)+?, last_error=?, updated_at=? "
+            "WHERE job_id=? AND user_id=?",
+            (status, increment, error, iso(), job_id, uid),
+        )
+
+    def progress() -> None:
+        counts = {r["status"]: r["n"] for r in db.rows(
+            "SELECT status,COUNT(*) AS n FROM broadcast_targets WHERE job_id=? GROUP BY status", (job_id,))}
+        ok = counts.get("ok", 0)
+        failed = max(0, sum(counts.values()) - ok)
+        db.execute("UPDATE broadcast_jobs SET sent=?,failed=? WHERE id=?", (ok, failed, job_id))
 
     try:
-        workers=8; window=max(16,workers*4)
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"bc-{job_id}") as pool:
-            for offset in range(0,total,window):
-                futures=[pool.submit(_send_one,uid) for uid in ids[offset:offset+window]]
-                for f in as_completed(futures):
-                    ok=f.result()
-                    with lock:
-                        if ok: sent+=1
-                        else: failed+=1
-                        done_cnt+=1
-                        if done_cnt%25==0 or done_cnt==total:
-                            db.execute("UPDATE broadcast_jobs SET sent=?, failed=? WHERE id=?",(sent,failed,job_id))
-            # بدون مکث اضافی در loop؛ گیت مرکزی نرخ و 429 را کنترل می‌کند.
+        for round_no in range(1, 4):
+            queue = [r["user_id"] for r in db.rows(
+                "SELECT user_id FROM broadcast_targets WHERE job_id=? AND status IN ('pending','failed_network') ORDER BY user_id",
+                (job_id,))]
+            if not queue:
+                break  # R7: دور خالی اجرا نمی‌شود.
+            if round_no > 1:
+                bot_sender.pause_all(bot_sender.ROUND_PAUSE)
+                time.sleep(bot_sender.ROUND_PAUSE)
+                next_rate = min(2.0 * bot_sender.stable_bulk_rate(), bot_sender.MAX_BULK_RATE)
+                bot_sender.set_bulk_rate(next_rate)
+            executed_rounds += 1
+            for index, uid in enumerate(queue, 1):
+                try:
+                    send(uid)
+                    save(uid, "ok")
+                except Exception as exc:
+                    code = getattr(exc, "code", "")
+                    details = getattr(exc, "details", {}) or {}
+                    description = str(details.get("description", ""))
+                    if code == "BOT_BLOCKED":
+                        save(uid, "blocked", description or str(exc))
+                    elif code == "BALE_RATE_LIMITED":
+                        # gated() همین پیام را داخل بودجهٔ ۹۰۰s retry می‌کند؛ شکست نهایی در دور بعد retry می‌شود.
+                        save(uid, "pending", description or str(exc))
+                    elif code == "BALE_UNAVAILABLE":
+                        last_error = str(exc)
+                        retry_attempts = 0
+                        for delay in (2, 4, 8):
+                            time.sleep(delay)
+                            retry_attempts += 1
+                            try:
+                                send(uid)
+                                save(uid, "ok", increment=1 + retry_attempts)
+                                last_error = ""
+                                break
+                            except Exception as retry_exc:
+                                last_error = str(retry_exc)
+                                retry_code = getattr(retry_exc, "code", "")
+                                retry_details = getattr(retry_exc, "details", {}) or {}
+                                retry_desc = str(retry_details.get("description", ""))
+                                if retry_code == "BOT_BLOCKED":
+                                    save(uid, "blocked", retry_desc or str(retry_exc), increment=1 + retry_attempts)
+                                    last_error = ""
+                                    break
+                                if retry_code == "BALE_API_ERROR" and "BUTTON_TYPE_INVALID" in retry_desc:
+                                    log.error("broadcast %s BUTTON_TYPE_INVALID user=%s payload=%r", job_id, uid,
+                                              {"chat_id": uid, "text": payload_text})
+                                    save(uid, "failed_payload", retry_desc, increment=1 + retry_attempts)
+                                    last_error = ""
+                                    break
+                                if retry_code != "BALE_UNAVAILABLE":
+                                    # 429 را برای دور بعد نگه‌دار؛ خطای قطعی/نامشخص را هم بی‌دلیل retry نکن.
+                                    save(uid, "pending" if retry_code == "BALE_RATE_LIMITED" else "failed_network",
+                                         retry_desc or last_error, increment=1 + retry_attempts)
+                                    last_error = ""
+                                    break
+                        if last_error:
+                            save(uid, "failed_network", last_error, increment=4)
+                    elif code == "BALE_API_ERROR" and "BUTTON_TYPE_INVALID" in description:
+                        log.error("broadcast %s BUTTON_TYPE_INVALID user=%s payload=%r", job_id, uid,
+                                  {"chat_id": uid, "text": payload_text})
+                        save(uid, "failed_payload", description)
+                    else:
+                        log.exception("broadcast %s send failed for user %s", job_id, uid)
+                        save(uid, "failed_network", str(exc))
+                if index % 25 == 0:
+                    progress()
+            progress()  # وضعیت به‌روز در پایان هر دور
+            stable_rates.append(bot_sender.stable_bulk_rate())
+
+        # v6.0: پس از دور سوم هیچ گیرندهٔ باقیمانده‌ای در صف retry باقی نمی‌ماند.
+        db.execute(
+            "UPDATE broadcast_targets SET status='failed_undelivered', updated_at=? "
+            "WHERE job_id=? AND status IN ('pending','failed_network')",
+            (iso(), job_id),
+        )
     except Exception:
         log.exception("broadcast %s crashed", job_id)
-    finished_at = time.monotonic()
-    elapsed = max(0.0, finished_at - started_at)
-    db.execute("UPDATE broadcast_jobs SET status='done', sent=?, failed=?, finished_at=? WHERE id=?", (sent, failed, iso(), job_id))
-    log.info("broadcast %s done: sent=%s failed=%s elapsed=%.1fs", job_id, sent, failed, elapsed)
-    if settings.ADMIN_ID:
-        rate = (sent + failed) / elapsed if elapsed > 0 else 0.0
-        report = (
-            f"📋 گزارش پخش همگانی\n"
-            f"شناسه: {job_id}\n"
-            f"👥 گیرنده‌ها: {total}\n"
-            f"✅ موفق: {sent}\n"
-            f"⚠️ ناموفق: {failed}\n"
-            f"⏱ زمان: {elapsed:.1f} ثانیه\n"
-            f"⚡ میانگین پردازش: {rate:.2f} پیام/ثانیه"
-        )
-        try:
-            bale_api.send_message(settings.ADMIN_ID, report, level=bot_sender.NORMAL)
-        except Exception:
-            log.exception("could not send broadcast completion report to superadmin for %s", job_id)
+    finally:
+        progress()
+        finished_at = time.monotonic()
+        elapsed = max(0.0, finished_at - started_at)
+        db.execute("UPDATE broadcast_jobs SET status='done',finished_at=? WHERE id=?", (iso(), job_id))
+        counts = {r["status"]: r["n"] for r in db.rows(
+            "SELECT status,COUNT(*) AS n FROM broadcast_targets WHERE job_id=? GROUP BY status", (job_id,))}
+        failed_users = [r["user_id"] for r in db.rows(
+            "SELECT user_id FROM broadcast_targets WHERE job_id=? AND status='failed_undelivered' ORDER BY user_id",
+            (job_id,))]
+        log.info("broadcast %s done statuses=%s rounds=%d elapsed=%.1fs", job_id, counts, executed_rounds, elapsed)
+        if settings.ADMIN_ID:
+            report = (
+                f"📋 گزارش پخش همگانی\nشناسه: {job_id}\nگیرنده‌ها: {sum(counts.values())}\n"
+                f"✅ موفق: {counts.get('ok', 0)}\n🚫 مسدود: {counts.get('blocked', 0)}\n"
+                f"🌐 خطای شبکه: {counts.get('failed_network', 0)}\n"
+                f"🧩 payload نامعتبر: {counts.get('failed_payload', 0)}\n"
+                f"⚠️ تحویل‌نشده: {counts.get('failed_undelivered', 0)}\n"
+                f"🔁 دورهای اجراشده: {executed_rounds}\n⏱ زمان کل: {elapsed:.1f} ثانیه\n"
+                f"📈 نرخ پایدار هر دور: {', '.join(f'{r:.2f}' for r in stable_rates) or '—'}"
+            )
+            if failed_users:
+                if len(failed_users) <= 50:
+                    report += "\nکاربران تحویل‌نشده: " + ", ".join(map(str, failed_users))
+                else:
+                    report += f"\nکاربران تحویل‌نشده: {len(failed_users)} نفر"
+            try:
+                bale_api.send_message(settings.ADMIN_ID, report, level=bot_sender.NORMAL)
+            except Exception:
+                log.exception("could not send broadcast completion report to superadmin for %s", job_id)
 
 
-# ---------------- v5.5: سرعت ارسال قابل تنظیم از پنل ادمین ----------------
+# ---------------- v6.0: سرعت ارسال قابل تنظیم از پنل ادمین ----------------
 # مقادیر در جدول settings ذخیره می‌شوند و در استارت‌آپ بازسازی می‌شوند؛ تغییر از
-# پنل لحظتی (ใต้ قفل گیت) اعمال می‌شود. گیت کل و مدیریت ۴۲۹ همچنان فعال است —
-# بنابراین افزایش سرعت تا سقف مطلق (گیت ۲.۹ / پخش ۲.۸) بدون خطر غرق‌شدن در ۴۲۹ است.
+# پنل لحظتی (زیر قفل گیت) اعمال می‌شود؛ نرخ تعاملی ۲.۸ مستقل از سقف bulk برابر ۱۲ است.
 _SPEED_KEY_GATE = "broadcast_gate_rate"
 _SPEED_KEY_BULK = "broadcast_bulk_rate"
 
@@ -354,8 +444,7 @@ def _spd_float(value, default: float) -> float:
 def set_broadcast_speed(gate_rate: float, bulk_rate: float) -> dict:
     """تنظیم سرعت از پنل ادمین — بشكل لحظتی و محفوظ در دیتابیس.
 
-    مقادیر خارج از بازه مجاز (گیت ۰.۵–۲.۹، پخش ۰.۲–۲.۸) با خطای VALIDATION_ERROR
-    رد می‌شوند؛ همچنین از سقف نرخ پایهٔ رسمی بله (۳ پیام/ثانیه) هرگز عبور نمی‌کنیم.
+    # v6.0: bulk از ۰.۲ تا ۱۲ قابل تنظیم است؛ گیت تعاملی جداگانه باقی می‌ماند.
     """
     import bot_sender
 
@@ -369,7 +458,7 @@ def set_broadcast_speed(gate_rate: float, bulk_rate: float) -> dict:
                        f"نرخ کل باید بین ۰.۵ و {bot_sender.MAX_GATE_RATE} پیام/ثانیه باشد (زیر نرخ پایهٔ بله).", 422)
     if not (0.2 <= bulk_rate <= bot_sender.MAX_BULK_RATE):
         raise AppError("VALIDATION_ERROR",
-                       f"نرخ پخش باید بین ۰.۲ و {bot_sender.MAX_BULK_RATE} پیام/ثانیه باشد.", 422)
+                       f"نرخ پخش باید بین ۰.۲ و ۱۲ پیام/ثانیه باشد.", 422)
     db.kv_set(_SPEED_KEY_GATE, f"{gate_rate:.2f}")
     db.kv_set(_SPEED_KEY_BULK, f"{bulk_rate:.2f}")
     bot_sender.set_gate_rate(gate_rate)
@@ -398,7 +487,10 @@ def broadcast_status(job_id: str) -> dict:
     j = db.row("SELECT * FROM broadcast_jobs WHERE id=?", (job_id,))
     if not j:
         raise AppError("NOT_FOUND", "پخش پیدا نشد.", 404)
-    return _job_view(j)
+    counts = {r["status"]: r["n"] for r in db.rows(
+        "SELECT status,COUNT(*) AS n FROM broadcast_targets WHERE job_id=? GROUP BY status", (job_id,))}
+    return {**_job_view(j), "status_counts": {key: counts.get(key, 0) for key in
+            ("pending", "ok", "blocked", "failed_network", "failed_payload", "failed_undelivered")}}
 
 
 def recover_jobs() -> None:

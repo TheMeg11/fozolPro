@@ -199,27 +199,27 @@ class ChallengeTests(unittest.TestCase):
         ok,_=namespace["parse_button_definitions"]("ادمین|bot:admin_panel")
         self.assertFalse(ok)
 
-    def test_admin_broadcast_uses_parallel_workers_for_10k_scale(self):
+    def test_admin_broadcast_uses_persisted_targets_and_sends_sequentially(self):
         from services.admin import _run_broadcast
-        import threading
-        active=peak=0; sent=[]; guard=threading.Lock(); gate=threading.Barrier(4)
+        from services.common import iso
+        job_id="test-10k"
+        created=iso()
+        with db.tx() as conn:
+            conn.execute("INSERT INTO broadcast_jobs(id,target,text,status,total,created_at) VALUES(?, 'all', ?, 'running', ?, ?)",
+                         (job_id,"test message",100,created))
+            conn.executemany("INSERT INTO broadcast_targets(job_id,user_id,status,updated_at) VALUES(?,?,'pending',?)",
+                             [(job_id,uid,created) for uid in range(100)])
+        sent=[]
         def sender(uid):
-            nonlocal active,peak
-            with guard:
-                active+=1; peak=max(peak,active)
-            if uid<4: gate.wait(timeout=3)
             sent.append(uid)
-            with guard: active-=1
         with patch.object(admin.settings,"ADMIN_ID",12345), patch.object(admin.bale_api,"send_message") as notify_admin:
-            _run_broadcast("test-10k",list(range(100)),sender)
-        self.assertEqual(len(sent),100)
-        self.assertGreater(peak,1)
-        self.assertLessEqual(peak,8)
+            _run_broadcast(job_id,list(range(100)),sender)
+        self.assertEqual(sent,list(range(100)))
         notify_admin.assert_called_once()
         report=notify_admin.call_args.args[1]
-        self.assertIn("test-10k",report)
+        self.assertIn(job_id,report)
         self.assertIn("100",report)
-        self.assertIn("میانگین پردازش",report)
+        self.assertIn("دورهای اجراشده",report)
 
     def test_simultaneous_creation_is_atomic(self):
         def create_run(_):

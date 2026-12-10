@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-bot_sender.py — v5.1: کنترل نرخ ارسال بله با «اولویت» + توقف سراسری هوشمند
+bot_sender.py — v6.0: اولویت ارسال + کنترل تطبیقی rate-probe برای پخش همگانی
 ================================================================================
 طبق اعلان رسمی بله (ble.ir/botnews — محدودیت تعاملی):
   • نرخ پایهٔ ارسال هر ربات: ۳ پیام/ثانیه (بدون نیاز به تعامل کاربران).
@@ -31,9 +31,8 @@ bot_sender.py — v5.1: کنترل نرخ ارسال بله با «اولویت�
     - high/normal: ۱۰ ثانیه (پیش‌فرض) — بیشتر از این، سریع شکست می‌خورد تا
       نخ هندلر آزاد بماند و ربات از دسترس خارج نشود.
     - bulk: ۱۰ دقیقه — پخش همگانی می‌تواند صبر کند (چون نخ هندلر نیست).
-  • سردشدن تطبیقی با بازیابی تدریجی: هر پنجرهٔ سردی نرخ را ۲۵٪ کم می‌کند
-    (کف ۵۰٪) و بعد از پایان پنجره، هر ۳۰ ثانیه ۱۰٪ به نرخ اضافه می‌شود.
-    (v5.0 هر ۴۲۹ را «now+120s» می‌کرد و نرخ هیچ‌وقت برنمی‌گشت.)
+  • v6.0: هر ۴۲۹ نرخ bulk را نصف می‌کند (کف ۲/ثانیه)؛ پس از سکوت، نرخ با
+    probeهای ۴، ۶، ۹ و ۱۲/ثانیه و اعتبارسنجی ۳۰ثانیه‌ای بالا می‌رود.
   • متدهای خواندنی (getUpdates/getChat/answerCallbackQuery/…) گیت نرخ ندارند؛
     فقط ۴۲۹ آن‌ها با بودجهٔ کوتاه مدیریت می‌شود تا polling کند نشود.
   • ۴۰۳ (کاربر ربات را بلاک کرده) و ۴۰۰ هرگز تلاش مجدد نمی‌شوند.
@@ -41,21 +40,20 @@ bot_sender.py — v5.1: کنترل نرخ ارسال بله با «اولویت�
 تنظیمات (همهٔ متغیرهای محیطی؛ پیش‌فرض‌ها زیر سقف رسمی بله‌اند):
   SEND_GATE_RATE_PER_SEC=2.8      نرخ کل پیام‌سازها (پاسخ تعاملی + اعلان + پخش)
   SEND_GATE_BURST=3               ظرف لحظه‌ای
-  SEND_BULK_RATE_PER_SEC=2.8      سقف نرخ لِین پخش همگانی (زیر نرخ پایهٔ بله)
+  SEND_BULK_RATE_PER_SEC=12       نرخ آغازین/سقف bulk؛ حداقل ۲ پیام/ثانیه
   SEND_GATE_EDIT_RATE_PER_SEC=4   نرخ ادیت/حذف/تایپینگ
   SEND_GATE_PER_CHAT_SEC=1.0      حداقل فاصلهٔ دو پیام جدید به یک چت
   SEND_INLINE_MAX_WAIT=10         بودجهٔ انتظار پاسخ تعاملی (ثانیه)
-  SEND_BULK_MAX_WAIT=600          بودجهٔ انتظار لِین پخش (ثانیه)
-  SEND_429_MAX_RETRIES=4          سقف تلاش مجدد هر فراخوانی
-  SEND_429_MAX_PAUSE=120          سقف توقف سراسری به‌خاطر یک 429 (ثانیه)
-  SEND_GATE_429_COOLDOWN=60       طول پنجرهٔ سردی (ثانیه)
+  SEND_BULK_MAX_WAIT=900         بودجهٔ انتظار لِین پخش (ثانیه)
+  SEND_429_MAX_RETRIES=4         سقف تلاش مجدد هر فراخوانی
+  SEND_429_MAX_PAUSE=120         سقف توقف سراسری به‌خاطر یک ۴۲۹ (ثانیه)
+  SEND_PROBE_WAIT0=120           مکث اولیه پیش از probe نرخ بعدی
+  SEND_PROBE_TRIAL=30            دورهٔ اعتبارسنجی هر نرخ probe
 
-v5.5: سقف‌ها به حداکثر منطقی بالا رفتند (گیت کل ۲.۸ و لِین پخش ۲.۵ پیام/ثانیه — هر دو
-زیر نرخ پایهٔ رسمی بله، ۳ پیام/ثانیه). گیت تمام مسئولیت کنترل نرخ + مدیریت ۴۲۹
-(توقف سراسری، سردکردن تطبیقی، بازیابی) را بر عهده دارد، بنابراین افزایش نرخ همزمان با
-حذف مکث‌های تکراری در مسیرهای پخش، سرعت پخش را بدون خطر غرق‌شدن در ۴۲۹ افزایش می‌دهد.
-سرعت هر دو لِین هم از پنل ادمین (جدول settings) قابل تنظیم است — fn set_gate_rate /
-set_bulk_rate تغییر لحظاتی دارند و در استارت‌آپ از مقدار ذخیره‌شده بازسازی می‌شوند.
+v6.0: لِین bulk مستقل از سهمیهٔ توکن تعاملی است، ولی در حضور صف high/normal توکن
+نمی‌گیرد. پاسخ‌های تعاملی همچنان با نرخ مستقل ۲.۸/ثانیه اجرا می‌شوند؛ هر ۴۲۹
+ارسال را سراسری متوقف می‌کند و موجب کاهش/آزمون مجدد نرخ bulk می‌شود. تنظیم bulk
+از پنل ادمین و متغیرهای محیطی محدود به سقف ۱۲ پیام/ثانیه است.
 """
 from __future__ import annotations
 
@@ -87,24 +85,27 @@ def _env_int(name: str, default: int) -> int:
 
 # ─── تنظیمات (پیش‌فرض = زیر سقف رسمی بله) ───
 # v5.5: حداکثر منطقی — گیت کل ۲.۸ و لِین پخش ۲.۵ پیام/ثانیه (سقف رسمی بله: ۳/ثانیه).
-MAX_GATE_RATE = 2.9    # سقف مطلق گیت کل — همیشه زیر نرخ پایهٔ رسمی بله
-MAX_BULK_RATE = 2.8    # سقف مطلق لِین پخش
-RATE_PER_SEC = max(0.5, min(MAX_GATE_RATE, _env_float("SEND_GATE_RATE_PER_SEC", 2.8)))   # پیام/ثانیه (کل)
+# v6.0: کنترل تطبیقی مستقل لِین پخش؛ گیت تعاملی همچنان ۲.۸ پیام/ثانیه است.
+MAX_GATE_RATE = 2.9
+MAX_BULK_RATE = 12.0
+BULK_RATE_PER_SEC = max(2.0, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_PER_SEC", 12.0)))
+BULK_RATE_MIN = max(2.0, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_MIN", 2.0)))
+PROBE_WAIT0 = max(1.0, _env_float("SEND_PROBE_WAIT0", 120.0))
+PROBE_WAIT_CAP = max(PROBE_WAIT0, _env_float("SEND_PROBE_WAIT_CAP", 600.0))
+PROBE_TRIAL = max(1.0, _env_float("SEND_PROBE_TRIAL", 30.0))
+FLOOR_PAUSE = max(1.0, _env_float("SEND_FLOOR_PAUSE", 120.0))
+ROUND_PAUSE = max(0.0, _env_float("SEND_ROUND_PAUSE", 120.0))
+RATE_PER_SEC = max(0.5, min(MAX_GATE_RATE, _env_float("SEND_GATE_RATE_PER_SEC", 2.8)))
 BURST = max(1, _env_int("SEND_GATE_BURST", 3))
-BULK_RATE_PER_SEC = max(0.2, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_PER_SEC", 2.8)))
 EDIT_RATE_PER_SEC = max(1.0, _env_float("SEND_GATE_EDIT_RATE_PER_SEC", 4.0))
 EDIT_BURST = max(1, _env_int("SEND_GATE_EDIT_BURST", 4))
 PER_CHAT_SEC = max(0.0, _env_float("SEND_GATE_PER_CHAT_SEC", 1.0))            # فاصلهٔ هر چت
 MAX_429_RETRIES = max(0, _env_int("SEND_429_MAX_RETRIES", 4))
 DEFAULT_429_WAIT = max(0.5, _env_float("SEND_429_DEFAULT_WAIT", 3.0))
 MAX_429_PAUSE = max(5.0, _env_float("SEND_429_MAX_PAUSE", 120.0))
-COOLDOWN_SEC = max(5.0, _env_float("SEND_GATE_429_COOLDOWN", 60.0))
-COOLDOWN_FACTOR = min(1.0, max(0.2, _env_float("SEND_GATE_429_FACTOR", 0.75)))  # ضریب هر پنجره
-MIN_FACTOR = min(1.0, max(0.1, _env_float("SEND_GATE_MIN_FACTOR", 0.5)))       # کف (۵۰٪ نرخ پایه)
-RECOVERY_STEP_SEC = max(10.0, _env_float("SEND_GATE_RECOVERY_SEC", 30.0))
-RECOVERY_STEP = min(1.0, max(0.01, _env_float("SEND_GATE_RECOVERY_STEP", 0.1)))
 INLINE_BUDGET = max(1.0, _env_float("SEND_INLINE_MAX_WAIT", 10.0))            # پاسخ تعاملی
-BULK_BUDGET = max(30.0, _env_float("SEND_BULK_MAX_WAIT", 600.0))              # لِین پخش
+# v6.0: بودجهٔ ۱۵ دقیقه‌ای برای موج 429 و retryهای درون‌گیت.
+BULK_BUDGET = max(30.0, _env_float("SEND_BULK_MAX_WAIT", 900.0))              # لِین پخش
 READ_BUDGET = max(1.0, _env_float("SEND_READ_MAX_WAIT", 6.0))                 # خواندنی‌ها
 STATS_LOG_SEC = max(60.0, _env_float("SEND_STATS_LOG_SEC", 300.0))
 
@@ -227,29 +228,40 @@ def _is_retryable(exc: BaseException) -> bool:
 class _Gate:
     """توکن-باکت thread-safe با اولویت، توقف سراسری و نرخ تطبیقی خودبازیاب."""
 
+    # v6.0: گیت تعاملی مستقل می‌ماند؛ bulk از بودجهٔ توکن مستقل و نردبان probe استفاده می‌کند.
     def __init__(self, rate: float, burst: int, bulk_rate: float | None = None):
         self._base_rate = float(rate)
         self._burst = float(burst)
         self._tokens = float(burst)
         self._ts = time.monotonic()
-        self._bulk_base = float(bulk_rate or rate)
-        self._bulk_tokens = 1.0
-        self._factor = 1.0
-        self._cooldown_until = 0.0
-        self._recover_at = 0.0
+        self._bulk_base = float(bulk_rate if bulk_rate is not None else BULK_RATE_PER_SEC)
+        self._stable_bulk_base = self._bulk_base
+        self._bulk_tokens = float(burst)
+        self._probe_wait = PROBE_WAIT0
+        self._last_429 = self._ts
+        self._last_probe_success = 0.0
+        self._probe_trial_until = 0.0
+        self._probe_level = None
         self._pause_until = 0.0
         self._waiting = {HIGH: 0, NORMAL: 0, BULK: 0}
         self._cond = threading.Condition()
 
-    # --- داخلی (فقط با قفل گرفته‌شده) ---
-    def _rate(self, now: float) -> float:
-        if now < self._cooldown_until:
-            return max(0.5, self._base_rate * self._factor)
-        # بازیابی تدریجی پس از پایان پنجرهٔ سردی
-        if self._factor < 1.0 and now >= self._recover_at:
-            self._factor = min(1.0, self._factor + RECOVERY_STEP)
-            self._recover_at = now + RECOVERY_STEP_SEC
-        return max(0.5, self._base_rate * self._factor)
+    def _probe_tick(self, now: float) -> None:
+        """v6.0: نردبان افزایشی، فراخوانی فقط زیر شرط گیت."""
+        if self._probe_trial_until and now >= self._probe_trial_until:
+            self._stable_bulk_base = self._bulk_base
+            self._probe_trial_until = 0.0
+            self._probe_level = None
+            self._probe_wait = PROBE_WAIT0
+            self._last_probe_success = now
+        probe_anchor = max(self._last_429, self._last_probe_success)
+        if (not self._probe_trial_until and self._bulk_base < BULK_RATE_PER_SEC
+                and now - probe_anchor >= self._probe_wait):
+            next_rate = next((r for r in (4.0, 6.0, 9.0, 12.0) if r > self._bulk_base), BULK_RATE_PER_SEC)
+            next_rate = min(BULK_RATE_PER_SEC, next_rate)
+            self._bulk_base = next_rate
+            self._probe_level = next_rate
+            self._probe_trial_until = now + PROBE_TRIAL
 
     def acquire(self, deadline: float, level: str = NORMAL, tokens: float = 1.0) -> None:
         """توکن می‌گیرد یا _BudgetExhausted می‌دهد (هرگز بیشتر از بودجه نمی‌خوابد)."""
@@ -259,52 +271,50 @@ class _Gate:
             try:
                 while True:
                     now = time.monotonic()
-                    # ۱) توقف سراسری ۴۲۹
+                    self._probe_tick(now)
                     if now < self._pause_until:
                         left = self._pause_until - now
                         if now + left > deadline:
                             raise _BudgetExhausted(left, "global flood pause")
                         self._cond.wait(timeout=min(left, 1.0))
                         continue
-                    # ۲) شارژ
                     prev_ts = self._ts
-                    rate = self._rate(now)
-                    self._tokens = min(self._burst, self._tokens + max(0.0, now - prev_ts) * rate)
+                    rate = self._base_rate
+                    elapsed = max(0.0, now - prev_ts)
+                    self._tokens = min(self._burst, self._tokens + elapsed * rate)
                     self._ts = now
-                    self._bulk_tokens = min(
-                        float(BURST), self._bulk_tokens + max(0.0, now - prev_ts) * min(self._bulk_base, rate)
-                    )
-                    # ۳) اولویت: high > normal > bulk
+                    self._bulk_tokens = min(float(BURST), self._bulk_tokens + elapsed * self._bulk_base)
                     if is_bulk:
                         blocked = self._waiting[HIGH] or self._waiting[NORMAL]
-                        if not blocked and self._bulk_tokens >= tokens and self._tokens >= tokens:
+                        if not blocked and self._bulk_tokens >= tokens:
                             self._bulk_tokens -= tokens
-                            self._tokens -= tokens
                             return
-                    else:
-                        if (level == HIGH or not self._waiting[HIGH]) and self._tokens >= tokens:
-                            self._tokens -= tokens
-                            return
-                    # ۴) انتظار
+                    elif (level == HIGH or not self._waiting[HIGH]) and self._tokens >= tokens:
+                        self._tokens -= tokens
+                        return
                     if now >= deadline:
                         raise _BudgetExhausted(None, "gate budget exhausted")
                     if is_bulk:
                         need = max(0.0, (tokens - self._bulk_tokens) / max(self._bulk_base, 0.1))
                     else:
-                        need = (tokens - self._tokens) / max(self._rate(now), 0.1)
+                        need = (tokens - self._tokens) / max(self._base_rate, 0.1)
                     self._cond.wait(timeout=max(0.05, min(need + 0.005, max(0.05, deadline - now), 5.0)))
             finally:
                 self._waiting[level] -= 1
+                self._cond.notify_all()
 
     def note_429(self, retry_after: float | None) -> float:
-        """توقف سراسری + سردکردن تطبیقی. مقدار توقف (ثانیه) را برمی‌گرداند."""
+        """v6.0: توقف سراسری، کاهش نیمه‌ای و تنظیم زمان probe."""
         with self._cond:
             now = time.monotonic()
-            pause = min(MAX_429_PAUSE, max(1.0, float(retry_after or DEFAULT_429_WAIT)))
-            if now >= self._cooldown_until:
-                self._factor = max(MIN_FACTOR, self._factor * COOLDOWN_FACTOR)
-            self._cooldown_until = max(self._cooldown_until, now + COOLDOWN_SEC)
-            self._recover_at = self._cooldown_until
+            pause = min(MAX_429_PAUSE, max(1.0, float(retry_after or DEFAULT_429_WAIT) + 0.5))
+            if self._bulk_base <= BULK_RATE_MIN + 0.01:
+                pause = FLOOR_PAUSE
+            self._bulk_base = max(self._bulk_base / 2.0, BULK_RATE_MIN)
+            self._probe_wait = min(self._probe_wait * 2.0, PROBE_WAIT_CAP)
+            self._last_429 = now
+            self._probe_trial_until = 0.0
+            self._probe_level = None
             self._pause_until = max(self._pause_until, now + pause)
             self._tokens = 0.0
             self._bulk_tokens = 0.0
@@ -318,9 +328,15 @@ class _Gate:
 
     def snapshot(self) -> dict:
         with self._cond:
+            now = time.monotonic()
+            self._probe_tick(now)
             return {
-                "tokens": round(self._tokens, 2), "factor": round(self._factor, 2),
-                "pause_left": round(max(0.0, self._pause_until - time.monotonic()), 1),
+                "tokens": round(self._tokens, 2), "bulk_rate_per_sec": round(self._bulk_base, 2),
+                "stable_bulk_rate_per_sec": round(self._stable_bulk_base, 2),
+                "probe_wait": round(self._probe_wait, 1),
+                "since_429": round(max(0.0, now - self._last_429), 1),
+                "probe_level": self._probe_level,
+                "pause_left": round(max(0.0, self._pause_until - now), 1),
                 "waiting": dict(self._waiting),
             }
 
@@ -341,8 +357,15 @@ class _Gate:
         v = float(rate)
         if not (v == v) or v < 0.2 or v > MAX_BULK_RATE:
             v = max(0.2, min(MAX_BULK_RATE, v if v == v else self._bulk_base))
+        # v6.0: API نرخ ۰.۲–۱۲ می‌پذیرد، اما نرخ عملیاتی هرگز از کف مطلق ۲ پایین‌تر نمی‌رود.
+        v = max(BULK_RATE_MIN, v)
         with self._cond:
             self._bulk_base = float(v)
+            self._stable_bulk_base = float(v)
+            self._probe_wait = PROBE_WAIT0
+            self._last_probe_success = time.monotonic()
+            self._probe_trial_until = 0.0
+            self._probe_level = None
             self._cond.notify_all()
             return self._bulk_base
 
@@ -357,11 +380,25 @@ def set_gate_rate(rate: float) -> float:
 
 
 def set_bulk_rate(rate: float) -> float:
-    """تنظیم نرخ لِین پخش همگانی (پیام/ثانیه) از پنل ادمین —فوراً لحظتی اعمال می‌شود.
-    هر دو گیت (عملی + سبک) همگام تنظیم می‌شوند."""
+    """v6.0: تنظیم bulk (۰.۲ تا ۱۲)؛ نرخ گیت تعاملی را تغییر نمی‌دهد."""
     v = _gate.set_bulk_rate(rate)
     _light_gate.set_bulk_rate(v)
     return v
+
+
+def stable_bulk_rate() -> float:
+    """v6.0: نرخ پایدار پس از تکمیل اعتبارسنجی probe."""
+    with _gate._cond:
+        return float(_gate._stable_bulk_base)
+
+
+def pause_all(seconds: float) -> None:
+    """v6.0: توقف موقت ارسال در هر دو lane (برای فاصلهٔ ساکت بین دورها)."""
+    until = time.monotonic() + max(0.0, float(seconds))
+    for gate in (_gate, _light_gate):
+        with gate._cond:
+            gate._pause_until = max(gate._pause_until, until)
+            gate._cond.notify_all()
 
 
 def sender_speed() -> dict:
@@ -371,7 +408,10 @@ def sender_speed() -> dict:
         "bulk_rate_per_sec": round(_gate._bulk_base, 2),
         "max_gate_rate": MAX_GATE_RATE,
         "max_bulk_rate": MAX_BULK_RATE,
-        "factor": round(_gate._factor, 2),
+        "probe_wait": _gate.snapshot()["probe_wait"],
+        "since_429": _gate.snapshot()["since_429"],
+        "probe_level": _gate.snapshot()["probe_level"],
+        "stable_bulk_rate_per_sec": _gate.snapshot()["stable_bulk_rate_per_sec"],
     }
 
 
@@ -488,7 +528,9 @@ def stats_text() -> str:
         f" | رد سریع: {s['fast_fails']}\n"
         f"⏱️ انتظار گیت: میانگین {s['wait_avg']:.2f}s | بیشینه {s['wait_max']:.2f}s | "
         f"نرخ ۶۰ثانیهٔ اخیر: {s['rate60']} پیام/دقیقه\n"
-        f"🚦 گیت: نرخ {RATE_PER_SEC:.1f}/s (ضریب {g['factor']:.2f}) | توقف باقی‌مانده "
+        f"🚦 گیت تعاملی: {RATE_PER_SEC:.1f}/s | bulk: {g['bulk_rate_per_sec']:.1f}/s "
+        f"(پایدار {g['stable_bulk_rate_per_sec']:.1f}/s، probe={g['probe_level']}, "
+        f"wait={g['probe_wait']:.0f}s، از 429={g['since_429']:.0f}s) | توقف "
         f"{g['pause_left']:.1f}s | صف: {g['waiting']}"
     )
 
@@ -501,10 +543,10 @@ def _stats_logger() -> None:
             g = _gate.snapshot()
             log.info(
                 "[sender] sent=%d edits=%d 429=%d errors=%d fast_fail=%d wait_avg=%.2fs "
-                "wait_max=%.2fs rate60=%d/min gate=%.1f/s factor=%.2f pause=%.1fs queue=%s",
+                "wait_max=%.2fs rate60=%d/min gate=%.1f/s bulk=%.1f/s probe_wait=%.1f pause=%.1fs queue=%s",
                 s["sent"], s["edits"], s["429"], s["errors"], s["fast_fails"],
                 s["wait_avg"], s["wait_max"], s["rate60"], RATE_PER_SEC,
-                g["factor"], g["pause_left"], g["waiting"],
+                g["bulk_rate_per_sec"], g["probe_wait"], g["pause_left"], g["waiting"],
             )
 
 
