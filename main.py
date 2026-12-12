@@ -3,7 +3,6 @@ from telebot import apihelper, types
 import os, io, sqlite3, datetime, time, threading, re, string, requests, random, logging, sys, shutil, tempfile, hashlib
 from collections import defaultdict, deque
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 
 # v5.3: هک sys.path ('/home/z/...') حذف شد — jdatetime از requirements نصب می‌شود
 try:
@@ -18,6 +17,7 @@ import config
 import memguard  # v5.1: گارد حافظه (RSS واقعی + بهداشت دوره‌ای)
 import bot_sender  # v5.0: ماژول ارسال متمرکز — گیت سراسری + مدیریت 429 + آمار برای همهٔ ارسال‌ها
 from telebot.apihelper import ApiTelegramException
+from bot_broadcast import BroadcastPanel
 
 # ====== v3.9: ماژول لیدربورد تصویری (Pillow) — در نبودش، حالت متنی ======
 try:
@@ -131,12 +131,6 @@ BUY_VIP_PHOTO_ID = config.BUY_VIP_PHOTO_ID
 LEVEL_UP_PHOTO_ID = config.LEVEL_UP_PHOTO_ID
 CHALLENGE_PHOTO_ID = config.CHALLENGE_PHOTO_ID  # v3.24.0: عکس منوی فضول‌گیر برتر
 LINK_TUTORIAL_VIDEO_ID = config.LINK_TUTORIAL_VIDEO_ID
-
-# تنظیمات پخش همگانی
-BROADCAST_WORKERS = config.BROADCAST_WORKERS
-BROADCAST_BATCH_SIZE = config.BROADCAST_BATCH_SIZE
-BROADCAST_BATCH_DELAY = config.BROADCAST_BATCH_DELAY
-BROADCAST_TIMEOUT = config.BROADCAST_TIMEOUT
 
 # تنظیمات XP
 XP_BONUS_ONE_TIME = config.XP_BONUS_ONE_TIME
@@ -256,7 +250,7 @@ def _bale_make_request(token, method_url, params=None, method='post', files=None
     v3.24.0: payload های بزرگ (URI بلند) به‌جای Query String با فرم‌بادی ارسال می‌شوند.
     v5.0: کل dispatch از bot_sender.gated می‌گذرد — گیت سراسری نرخ (زیر سقف ۳/ثانیهٔ بله)،
     فاصلهٔ هر چت، مدیریت 429 با retry_after و آمار؛ برای «همهٔ» نمونه‌های TeleBot این پروسه.
-    (این تابع فقط در همین ماژول به apihelper وصل می‌شود؛ broadcast_bot و بک‌گراندها هم از همین مسیر می‌روند.)"""
+    (این تابع فقط در همین ماژول به apihelper وصل می‌شود؛ پخش همگانی و بک‌گراندها هم از همین مسیر می‌روند.)"""
     if params and 'reply_parameters' in params:
         try:
             rp = params['reply_parameters']
@@ -278,12 +272,10 @@ def _bale_make_request(token, method_url, params=None, method='post', files=None
 
     def _dispatch():
         # v3.24.0: مسیر فرم‌بادی فقط برای POST بدون فایل و payload بزرگ
-        if params and method == 'post' and not files:
-            try:
-                if _bale_estimate_uri_len(params) >= _BALE_JSON_BODY_MIN:
-                    return _bale_post_body(token, method_url, params)
-            except Exception:
-                pass  # هر مشکلی در تخمین/مسیر فرم‌بادی → رفتار عادی قبلی
+        # خطای پاسخ (از جمله ۴۲۹) باید به گیت برسد؛ تکرار فوری همان پیام با URL
+        # هم محدودیت بله را تشدید می‌کند و هم ممکن است پخش را دو بار تحویل دهد.
+        if params and method == 'post' and not files and _bale_estimate_uri_len(params) >= _BALE_JSON_BODY_MIN:
+            return _bale_post_body(token, method_url, params)
         return _original_make_request(token, method_url, params=params, method=method, files=files)
 
     return bot_sender.gated(_dispatch, method_url, params)
@@ -1281,11 +1273,14 @@ from bot_backups import (  # noqa: F401 — نام‌های منتقل‌شده 
     _vacuum_due, _maintenance_before_backup, _snapshot_health_and_users, nightly_backup_loop,
     _restore_pending_lock, _restore_pending
 )
-def _set_restore_pending(val):
-    """v3.11: تنظیم امن فلگ انتظار بازیابی (از /restore و پنل ادمین)."""
+def _begin_restore():
+    """فایل پخش نباید به‌عنوان بکاپ خوانده شود یا پایگاه دادهٔ صف فعال تغییر کند."""
     global _restore_pending
     with _restore_pending_lock:
-        _restore_pending = val
+        if broadcast_panel.busy():
+            return False
+        _restore_pending = True
+        return True
 
 def _validate_sqlite_file(path):
     """بررسی اینکه فایل یک SQLite معتبر با جدول users باشد. خروجی: (ok, n_users یا پیام خطا)."""
@@ -1378,7 +1373,6 @@ def _swap_database_with_file(new_db_path):
 @bot.message_handler(commands=['restore'])
 def restore_cmd(message):
     """فعال‌سازی حالت انتظار برای دریافت فایل bot_data.db — فقط سوپر ادمین."""
-    global _restore_pending
     chat_id = message.chat.id
     if int(chat_id) != int(ADMIN_ID):
         # نکتهٔ حیاتی: عملیات بازیابی فقط برای سوپر ادمین مجاز است.
@@ -1387,9 +1381,10 @@ def restore_cmd(message):
         except Exception:
             pass
         return
-    with _restore_pending_lock:
-        _restore_pending = True
     try:
+        if not _begin_restore():
+            bot.reply_to(message, "ابتدا پخش همگانی را لغو کنید یا تا پایان ارسال صبر کنید.")
+            return
         bot.reply_to(message,
             "📤 لطفاً فایل bot_data.db (یا فایل فشردهٔ .gz بکاپ) را همین‌جا ارسال کنید.\n"
             "⏳ منتظر دریافت فایل هستم... (برای لغو: /cancel)")
@@ -1480,148 +1475,7 @@ def restore_receive_document(message):
         try: bot.reply_to(message, f"❌ خطا در بازیابی دیتابیس: {e}", reply_to_message_id=status.message_id if status else None)
         except Exception: pass
 
-# ====== وضعیت پخش همگانی (با Lock) ======
-# v5.5: RLock به‌دلیل فراخوانی‌های درونی — broadcast_handler در داخل این قفل، set_broadcast_mode /
-# clear_broadcast_forward_mode را فراخوانی می‌کند؛ با Lock غیر-reentrant، آن‌ها خودکش می‌شدند.
-broadcast_lock = threading.RLock()
-broadcast_mode = False
-broadcast_admin_chat = None
-broadcast_preview_msg = None
-broadcast_started_at = None
-broadcast_confirm_deadline = None   # v3.19: ددلاین تأیید پیش‌نمایش (۵ دقیقه)
-# دکمه‌های اینلاین اختیاری برای پخش همگانی (None = بدون دکمه)
-broadcast_inline_markup = None
-# وقتی True است، ادمین در حال وارد کردن تعریف دکمه‌هاست
-broadcast_awaiting_buttons = False
-# شناسه پیام پیش‌نمایش ارسال‌شده به ادمین — برای پاک‌سازی بعد از تصمیم نهایی
-broadcast_preview_sent_msg_id = None
-# NOTE: BROADCAST_TIMEOUT از config.py بارگذاری می‌شود؛ اینجا override نکنید
-
-# Flag توقف پخش همگانی — ادمین می‌تواند وسط ارسال آن را متوقف کند
-broadcast_stop_flag = threading.Event()
-
-# v5.5: وقتی پیام منبع پخش یک پیام «فوروارد‌شده» است، از ادمین می‌پرسیم که مایل است
-# پیام با ذکر منبع (فوروارد) یا بدون ذکر منبع (کپی — همان حالت پیشین) ارسال شود.
-# None = هنوز انتخاب نشده (پیش‌فرض در تائید: کپی، همان رفتار فعلی).
-broadcast_forward_mode = None        # None | "forward" | "copy"
-broadcast_fwd_question_msg_id = None  # شناسه پیام سؤال در چت ادمین (برای ویرایش/پاک‌سازی)
-
-# ====== حالت تبلیغ (Ad Mode) — پیام فضول‌گیری با دکمه‌های تبلیغاتی ======
-# سوپرادمین لینک می‌دهد؛ ربات همان قالب پیام «یه فضول روی لینک شما کلیک کرد!» را
-# برای همه کاربران می‌فرستد با این تفاوت که تمام دکمه‌ها به لینک تبلیغ اشاره می‌کنند.
-broadcast_ad_awaiting_link = False   # در انتظار دریافت لینک از سوپرادمین
-broadcast_ad_link = None             # لینک تبلیغ تأییدشده (برای لاگ/نمایش)
-broadcast_ad_started_at = None       # زمان ورود به حالت — برای تایم‌اوت انتظار لینک
-# پارسر ارسال پخش؛ فقط حالت تبلیغ «Markdown» است (قالب فضول‌گیری بولد دارد)
-broadcast_parse_mode = None
-
-def set_broadcast_mode(val, chat=None, msg=None, started=None):
-    """تنظیم حالت پخش همگانی.
-    هنگام خاموش کردن (val=False)، تمام متغیرهای وابسته از جمله دکمه‌ها و حالت تبلیغ ریست می‌شوند."""
-    global broadcast_mode, broadcast_admin_chat, broadcast_preview_msg, broadcast_started_at
-    global broadcast_confirm_deadline, broadcast_inline_markup, broadcast_awaiting_buttons
-    global broadcast_preview_sent_msg_id
-    global broadcast_parse_mode, broadcast_ad_awaiting_link, broadcast_ad_link, broadcast_ad_started_at
-    with broadcast_lock:
-        broadcast_mode = val
-        broadcast_admin_chat = chat
-        broadcast_preview_msg = msg
-        broadcast_started_at = started
-        if not val:
-            broadcast_confirm_deadline = None
-            broadcast_inline_markup = None
-            broadcast_awaiting_buttons = False
-            broadcast_preview_sent_msg_id = None
-            broadcast_parse_mode = None
-            broadcast_ad_awaiting_link = False
-            broadcast_ad_link = None
-            broadcast_ad_started_at = None
-            # v5.5: ریست انتخاب فوروارد (پیام سؤال در callback لغو جداگانه پاک می‌شود)
-            clear_broadcast_forward_mode()
-
-def set_broadcast_inline_markup(markup):
-    """تنظیم دکمه‌های اینلاین برای پیام پخش همگانی."""
-    global broadcast_inline_markup
-    with broadcast_lock:
-        broadcast_inline_markup = markup
-
-def set_broadcast_awaiting_buttons(val):
-    """تنظیم حالت انتظار برای دریافت تعریف دکمه‌ها از ادمین."""
-    global broadcast_awaiting_buttons
-    with broadcast_lock:
-        broadcast_awaiting_buttons = val
-
-def get_broadcast_inline_markup():
-    """گرفتن کپی امن از دکمه‌های اینلاین فعلی پخش همگانی (یا None)."""
-    with broadcast_lock:
-        return broadcast_inline_markup
-
-def set_broadcast_preview_sent_msg_id(msg_id):
-    """ذخیره شناسه پیام پیش‌نمایش برای پاک‌سازی بعدی."""
-    global broadcast_preview_sent_msg_id
-    with broadcast_lock:
-        broadcast_preview_sent_msg_id = msg_id
-
-def get_broadcast_preview_sent_msg_id():
-    """گرفتن شناسه پیام پیش‌نمایش."""
-    with broadcast_lock:
-        return broadcast_preview_sent_msg_id
-
-def get_broadcast_forward_mode():
-    """v5.5: حالت ارسال پیام فوروارد‌شده: None | «forward» | «copy»."""
-    with broadcast_lock:
-        return broadcast_forward_mode
-
-def set_broadcast_forward_mode(mode, question_msg_id=None):
-    """v5.5: ثبت انتخاب ادمین (فوروارد یا کپی) + شناسه پیام سؤال برای ویرایش."""
-    global broadcast_forward_mode, broadcast_fwd_question_msg_id
-    with broadcast_lock:
-        broadcast_forward_mode = mode
-        if question_msg_id is not None:
-            broadcast_fwd_question_msg_id = question_msg_id
-
-def clear_broadcast_forward_mode():
-    """v5.5: ریست حالت فوروارد (همراه با پاک‌سازی شناسه پیام سؤال)."""
-    global broadcast_forward_mode, broadcast_fwd_question_msg_id
-    with broadcast_lock:
-        broadcast_forward_mode = None
-        broadcast_fwd_question_msg_id = None
-
-def set_broadcast_ad_awaiting_link(val):
-    """حالت انتظار لینک تبلیغ (Ad Mode) را تنظیم می‌کند."""
-    global broadcast_ad_awaiting_link
-    with broadcast_lock:
-        broadcast_ad_awaiting_link = bool(val)
-
-def get_broadcast_ad_awaiting_link():
-    with broadcast_lock:
-        return broadcast_ad_awaiting_link
-
-def set_broadcast_ad_started_at(ts):
-    """زمان ورود به حالت تبلیغ — برای تایم‌اوت انتظار لینک."""
-    global broadcast_ad_started_at
-    with broadcast_lock:
-        broadcast_ad_started_at = ts
-
-def set_broadcast_ad_link(url):
-    global broadcast_ad_link
-    with broadcast_lock:
-        broadcast_ad_link = url
-
-def get_broadcast_ad_link():
-    with broadcast_lock:
-        return broadcast_ad_link
-
-def set_broadcast_parse_mode(pm):
-    """پارسر ارسال پخش — فقط حالت تبلیغ Markdown نیاز دارد (قالب فضول‌گیری بولد دارد)."""
-    global broadcast_parse_mode
-    with broadcast_lock:
-        broadcast_parse_mode = pm
-
-def get_broadcast_parse_mode():
-    with broadcast_lock:
-        return broadcast_parse_mode
-
+# ====== دکمه‌های مجاز پیام همگانی ======
 BROADCAST_BOT_ACTIONS = {
     "my_link_show": "نمایش تلهٔ من",
     "snooplist_page_1": "لیست فضول‌ها",
@@ -1672,87 +1526,6 @@ def parse_button_definitions(text):
     markup.add(*buttons)
     return (True,markup)
 
-def broadcast_preview_keyboard(total_users):
-    """کیبورد معمولی پیش‌نمایش پخش همگانی با دکمه‌های کنترلی.
-    شامل: مشاهده پیش‌نمایش / افزودن دکمه اینلاین / حذف دکمه‌ها / لغو."""
-    markup = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True, one_time_keyboard=True)
-    markup.add(
-        types.KeyboardButton("👁 مشاهده پیش‌نمایش"),
-        types.KeyboardButton("➕ افزودن دکمه اینلاین"),
-    )
-    with broadcast_lock:
-        has_buttons = broadcast_inline_markup is not None
-    if has_buttons:
-        markup.add(types.KeyboardButton("🗑 حذف دکمه‌ها"))
-    markup.add(types.KeyboardButton("❌ لغو"))
-    return markup
-
-def send_preview_to_admin(chat_id, preview_msg, inline_markup=None):
-    """ارسال پیش‌نمایش پیام پخش همگانی به ادمین.
-    استراتژی هوشمندانه (همان broadcast):
-    - اگه پیام متنی است و دکمه دارد: send_message با reply_markup (one-shot)
-    - اگه رسانه است یا بدون دکمه: copy_message + editMessageReplyMarkup
-
-    یک دکمه «✅ تأیید و ارسال به همه» نیز به انتهای دکمه‌ها اضافه می‌شود.
-    برمی‌گرداند: message_id پیام پیش‌نمایش یا None در صورت خطا."""
-    try:
-        # ساختن کیبورد نهایی: دکمه‌های اینلاین تعریف‌شده + دکمه تأیید
-        final_markup = types.InlineKeyboardMarkup(row_width=1)
-        if inline_markup is not None and inline_markup.keyboard:
-            for row in inline_markup.keyboard:
-                for btn in row:
-                    final_markup.add(btn)
-        final_markup.add(types.InlineKeyboardButton(
-            "✅ تأیید و ارسال به همه",
-            callback_data="broadcast_confirm_send_all"
-        ))
-
-        # تشخیص نوع پیام
-        is_text = hasattr(preview_msg, 'content_type') and preview_msg.content_type == 'text'
-        text_content = preview_msg.text if is_text else None
-
-        # استراتژی 1: پیام متنی با دکمه → one-shot send_message
-        if is_text and text_content is not None and inline_markup is not None:
-            try:
-                sent = bot.send_message(chat_id, text_content, reply_markup=final_markup)
-                return sent.message_id if sent and hasattr(sent, 'message_id') else None
-            except Exception as e:
-                logger.error(f"Preview (text one-shot) error: {e}")
-                # fallback به copy_message
-
-        # استراتژی 2: رسانه یا بدون دکمه → copy_message + editMessageReplyMarkup
-        sent = bot.copy_message(chat_id, from_chat_id=preview_msg.chat.id,
-                                message_id=preview_msg.message_id)
-        if not sent or not hasattr(sent, 'message_id'):
-            logger.error("Preview: copy_message returned no message_id")
-            return None
-        preview_msg_id = sent.message_id
-
-        # الصاق دکمه‌ها با editMessageReplyMarkup
-        try:
-            bot.edit_message_reply_markup(
-                chat_id=chat_id,
-                message_id=preview_msg_id,
-                reply_markup=final_markup,
-            )
-        except Exception as e:
-            logger.error(f"Preview: editMessageReplyMarkup failed: {e}")
-
-        return preview_msg_id
-    except Exception as e:
-        logger.error(f"send_preview_to_admin error: {e}")
-        return None
-
-def delete_preview_message(chat_id):
-    """حذف پیام پیش‌نمایش قبلی ادمین (اگه وجود داره)."""
-    msg_id = get_broadcast_preview_sent_msg_id()
-    if msg_id:
-        try:
-            bot.delete_message(chat_id, msg_id)
-        except Exception:
-            pass
-        set_broadcast_preview_sent_msg_id(None)
-
 # ====== حالت تبلیغ (Ad Mode) — broadcast پیام فضول‌گیری با دکمه‌های تبلیغاتی ======
 
 def _build_ad_message(url):
@@ -1781,586 +1554,6 @@ def _build_ad_message(url):
     )
     markup.add(types.InlineKeyboardButton("🔓 ببین کیه!", url=url))
     return msg, markup
-
-def _start_ad_broadcast(chat_id, url):
-    """نمونهٔ پیام تبلیغ را برای سوپرادمین می‌فرستد و state پیش‌نمایش/تأیید را آماده می‌کند.
-    بعد از این تابع، جریان تأیید همان مسیر استاندارد پخش همگانی است
-    (دکمهٔ «✅ تأیید و ارسال به همه» روی خود پیام نمونه).
-    نکته: parse_mode=Markdown ست می‌شود چون قالب فضول‌گیری بولد دارد و
-    broadcast_bot (برخلاف bot اصلی) پارسر پیش‌فرض ندارد."""
-    try:
-        total_users = len(db.get_broadcast_targets())
-        msg_text, ad_markup = _build_ad_message(url)
-        set_broadcast_ad_link(url)
-        set_broadcast_parse_mode("Markdown")
-        # پاک‌سازی پیش‌نمایش قبلی (اگه از جلسهٔ قبل مانده)
-        delete_preview_message(chat_id)
-
-        # کیبورد نهایی = دکمه‌های تبلیغ + دکمهٔ تأیید (مثل send_preview_to_admin)
-        final_markup = types.InlineKeyboardMarkup(row_width=1)
-        for row in ad_markup.keyboard:
-            for btn in row:
-                final_markup.add(btn)
-        final_markup.add(types.InlineKeyboardButton(
-            "✅ تأیید و ارسال به همه",
-            callback_data="broadcast_confirm_send_all"
-        ))
-
-        # ارسال نمونه — خودِ پیام پیش‌نمایش، دقیقاً همان چیزی است که به کاربران می‌رسد
-        sent = bot.send_message(chat_id, msg_text, reply_markup=final_markup)
-        sent_msg_id = sent.message_id if sent and hasattr(sent, 'message_id') else None
-
-        # آماده‌سازی state استاندارد پخش همگانی (پیش‌نمایش = پیام نمونه)
-        set_broadcast_mode(True, chat_id, sent, time.time())
-        global broadcast_confirm_deadline
-        with broadcast_lock:
-            broadcast_confirm_deadline = time.time() + BROADCAST_TIMEOUT
-        set_broadcast_inline_markup(ad_markup)
-        if sent_msg_id:
-            set_broadcast_preview_sent_msg_id(sent_msg_id)
-
-        try:
-            bot.send_message(chat_id,
-                f"📣 *حالت تبلیغ فعال شد*\n\n"
-                f"👆 پیام بالا، نمونهٔ دقیق پیامی است که برای همه ارسال می‌شود.\n"
-                f"👥 گیرندگان: {to_persian_digits(total_users)} کاربر\n"
-                f"🔗 تمام دکمه‌ها به این لینک اشاره می‌کنند:\n{escape_md(url)}\n\n"
-                f"✅ اگر اوکیه، روی «تأیید و ارسال به همه» زیر همان پیام بزنید.\n"
-                f"❌ برای لغو، دکمهٔ «لغو» را بزنید.\n"
-                f"⏳ اگر تا {BROADCAST_TIMEOUT//60} دقیقه تأیید نکنید، خودکار لغو می‌شود.",
-                reply_markup=types.ReplyKeyboardMarkup(
-                    row_width=1, resize_keyboard=True, one_time_keyboard=True
-                ).add(types.KeyboardButton("❌ لغو")),
-                parse_mode="Markdown")
-        except Exception as e:
-            logger.error(f"ad mode instructions error: {e}")
-    except Exception as e:
-        logger.error(f"ad broadcast start error: {e}")
-        set_broadcast_mode(False)
-        try:
-            bot.send_message(chat_id, "❌ خطا در ساخت پیام تبلیغ. دوباره تلاش کنید.",
-                             reply_markup=admin_panel_back_markup())
-        except Exception:
-            pass
-
-# ====== پخش همگانی (نسخه بهینه‌شده — Parallel + Smart Routing) ======
-
-def broadcast_safe_edit_text(text, chat_id, message_id, reply_markup=None, **kw):
-    """ادیت امن پیام پیشرفت پخش همگانی.
-    برخلاف safe_edit_text، در صورت شکست ادیت پیام جدید نمی‌فرستد — چون گزارش پیشرفت
-    هر ۵ ثانیه آپدیت می‌شود و ارسال پیام جدید در هر بار، موج پیام اضافی برای ادمین می‌سازد.
-    فقط لاگ می‌کند تا thread پخش با خطای ادیت متوقف نشود."""
-    if not message_id:
-        return
-    try:
-        bot.edit_message_text(text, chat_id, message_id, reply_markup=reply_markup, **kw)
-    except Exception as e:
-        # «message is not modified» بی‌اهمیت است (متن تغییری نکرده)؛ بقیه فقط لاگ
-        if 'message is not modified' not in str(e).lower():
-            logger.debug(f"broadcast_safe_edit_text: {e}")
-
-# Rate limiter سراسری برای جلوگیری از 429
-_broadcast_rate_lock = threading.Lock()
-_broadcast_last_send_times = deque()  # زمان‌های ارسال اخیر برای rate limiting
-
-def _rate_limit_wait(max_per_second=25):
-    """Rate limiting adaptive: اگه در آخر 1 ثانیه بیش از max_per_second ارسال شده، صبر کن."""
-    now = time.time()
-    with _broadcast_rate_lock:
-        # پاک‌سازی زمان‌های قدیمی‌تر از 1 ثانیه
-        while _broadcast_last_send_times and _broadcast_last_send_times[0] < now - 1.0:
-            _broadcast_last_send_times.popleft()
-        # اگه در آخر 1 ثانیه بیش از حد مجاز ارسال شده، صبر کن
-        if len(_broadcast_last_send_times) >= max_per_second:
-            wait_time = 1.0 - (now - _broadcast_last_send_times[0])
-            if wait_time > 0:
-                time.sleep(wait_time)
-                now = time.time()
-        _broadcast_last_send_times.append(now)
-
-# ====== پخش همگانی (نسخه بهینه‌شده — Parallel + Smart Routing) ======
-
-def _send_broadcast_single(broadcast_bot, uid, from_chat_id, message_id,
-                            reply_markup=None, is_text=False, text_content=None,
-                            parse_mode=None, forward_mode=None):
-    """ارسال یک پیام broadcast به یک کاربر.
-
-    استراتژی هوشمندانه:
-    - v5.5 اگر forward_mode == «forward»: فوروارد پیام منبع با ذکر منبع (سپس دکمه اگر
-      لازم بود با editMessageReplyMarkup الصاق می‌شود)
-    - اگه پیام متنی است و دکمه دارد: از send_message با reply_markup استفاده می‌کند (one-shot، سریع‌تر)
-    - اگه پیام رسانه‌ای است و دکمه دارد: copy_message + editMessageReplyMarkup (دو مرحله، لازم)
-    - اگه دکمه ندارد: فقط copy_message (یک مرحله)
-
-    برمی‌گرداند: ('ok' | 'blocked' | 'failed')
-    """
-    max_retries = 2
-    for attempt in range(max_retries + 1):
-        try:
-            # v5.0: rate-limit قدیمی (۲۵/ثانیه) حذف شد — گیت سراسری bot_sender
-            # نرخ همهٔ ارسال‌ها را مرکزی و زیر سقف بله نگه می‌دارد.
-
-            # v5.5: استراتژی فوروارد — پیام منبع با ذکر منبع فرستاده می‌شود و در صورت
-            # نیاز دکمه‌ها با editMessageReplyMarkup روی پیام فوروارد شده الصاق می‌شوند
-            if forward_mode == 'forward':
-                sent = broadcast_bot.forward_message(
-                    uid,
-                    from_chat_id=from_chat_id,
-                    message_id=message_id,
-                )
-                if reply_markup is not None and sent and hasattr(sent, 'message_id'):
-                    try:
-                        broadcast_bot.edit_message_reply_markup(
-                            chat_id=uid, message_id=sent.message_id, reply_markup=reply_markup,
-                        )
-                    except ApiTelegramException as e:
-                        if e.error_code == 429:
-                            time.sleep(1)
-                            try:
-                                broadcast_bot.edit_message_reply_markup(
-                                    chat_id=uid, message_id=sent.message_id, reply_markup=reply_markup,
-                                )
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
-                return 'ok'
-
-            # استراتژی 1: پیام متنی با دکمه → one-shot send_message
-            if is_text and text_content is not None and reply_markup is not None:
-                try:
-                    broadcast_bot.send_message(
-                        uid, text_content,
-                        reply_markup=reply_markup,
-                        parse_mode=parse_mode,
-                    )
-                    return 'ok'
-                except ApiTelegramException as e:
-                    if e.error_code == 403:
-                        return 'blocked'
-                    if e.error_code == 429 and attempt < max_retries:
-                        time.sleep(2 ** attempt)  # exponential backoff: 1s, 2s
-                        continue
-                    raise
-
-            # استراتژی 2: رسانه با دکمه → copy_message + editMessageReplyMarkup
-            # استراتژی 3: بدون دکمه → فقط copy_message
-            sent = broadcast_bot.copy_message(
-                uid,
-                from_chat_id=from_chat_id,
-                message_id=message_id,
-            )
-
-            # الصاق دکمه‌ها با editMessageReplyMarkup (فقط برای رسانه با دکمه)
-            if reply_markup is not None and sent and hasattr(sent, 'message_id'):
-                try:
-                    # v5.0: ادیت‌ها از گیت سبک bot_sender می‌گذرند (پیام جدید نمی‌سازند)
-                    broadcast_bot.edit_message_reply_markup(
-                        chat_id=uid,
-                        message_id=sent.message_id,
-                        reply_markup=reply_markup,
-                    )
-                except ApiTelegramException as e:
-                    # اگه edit ناموفق بود، پیام اصلی هنوز ارسال شده
-                    if e.error_code == 429:
-                        time.sleep(1)
-                        try:
-                            broadcast_bot.edit_message_reply_markup(
-                                chat_id=uid,
-                                message_id=sent.message_id,
-                                reply_markup=reply_markup,
-                            )
-                        except Exception:
-                            pass
-                    # سایر خطاها غیربحرانی هستند
-                except Exception:
-                    pass
-
-            return 'ok'
-
-        except ApiTelegramException as e:
-            if e.error_code == 403:
-                return 'blocked'
-            if e.error_code == 429 and attempt < max_retries:
-                # Rate limited — exponential backoff
-                time.sleep(2 ** attempt)
-                continue
-            return 'failed'
-        except Exception:
-            if attempt < max_retries:
-                time.sleep(0.5)
-                continue
-            return 'failed'
-    return 'failed'
-
-# ── v3.23: ادامهٔ پخش همگانی بعد از قطع/ری‌استارت (resume) ──
-BC_STATE_KEY = "broadcast_resume_state"
-
-def _bc_state_write(admin_chat_id, progress_msg_id, src_chat_id, src_msg_id, total, done, sent, blocked, failed, forward=None):
-    """ثبت وضعیت لحظه‌ای پخش در دیتابیس — بعد از کرش/ری‌استارت قابل ادامه است.
-    هر ~۱۰ ثانیه (هم‌زمان با گزارش پیشرفت) و هر ۲۰۰ پیام نوشته می‌شود.
-    v5.5: خطهٔ «forward» برای بازیابی حالت فوروارد/کپی در ادامه‌ی پخش half-done."""
-    try:
-        import json as _j
-        st = {"active": 1, "admin_chat": int(admin_chat_id or 0), "progress_msg": int(progress_msg_id or 0),
-              "src_chat": int(src_chat_id or 0), "src_msg": int(src_msg_id or 0),
-              "total": int(total or 0), "done": int(done or 0), "sent": int(sent or 0),
-              "blocked": int(blocked or 0), "failed": int(failed or 0),
-              "forward": forward or "copy"}
-        db.set_setting(BC_STATE_KEY, _j.dumps(st))
-    except Exception as e:
-        logger.error("bc state write error: %s", e)
-
-def _bc_state_clear():
-    try:
-        db.set_setting(BC_STATE_KEY, "")
-    except Exception:
-        pass
-
-def _bc_state_read():
-    """خواندن وضعیت پخش نیمه‌کاره — فقط اگر active باشد."""
-    try:
-        raw = db.get_setting(BC_STATE_KEY)
-        if not raw:
-            return None
-        import json as _j
-        st = _j.loads(raw)
-        if isinstance(st, dict) and st.get("active") == 1:
-            return st
-    except Exception:
-        pass
-    return None
-
-def _run_broadcast_async(admin_chat_id, preview_msg, resume_state=None, parse_mode_arg=None, forward_mode=None):
-    """اجرای پخش همگانی در thread جداگانه.
-    - نمونه مستقل TeleBot (جدا از ربات اصلی)
-    - ارسال موازی با ThreadPoolExecutor + rate limiter (۲۵ پیام/ثانیه)
-    - گزارش زنده هر ۵ ثانیه
-    - هندلینگ 429 و 403
-    - v3.23: resume_state — ادامهٔ پخش نیمه‌کاره بعد از قطع/ری‌استارت
-    - fix: در فراخوانی از callback «broadcast_confirm_send_all»، آرگومان سوم می‌تواند
-      InlineKeyboardMarkup باشد (نه دیکشنری resume) — چون set_broadcast_mode(False)
-      دکمه‌ها را پاک می‌کند، markup قبل از پاک‌شدن گرفته شده و باید همین‌جا منتقل شود.
-      اینجا تشخیص داده می‌شود: دیکشنری = state واقعی resume، غیردیکشنری = markup پخش تازه.
-    - حالت تبلیغ: parse_mode_arg («Markdown») برای رندر بولد قالب فضول‌گیری منتقل می‌شود.
-    - v5.5: forward_mode — «forward» (فوروارد با ذکر منبع) یا «copy» (بدون ذکر منبع)."""
-    # سازگاری فراخوانی‌ها: تفکیک markup از state واقعی resume
-    markup_arg = None
-    if resume_state is not None and not isinstance(resume_state, dict):
-        markup_arg = resume_state
-        resume_state = None
-    # رفع باگ: try/except در سطح topLevel تا thread در صورت خطا سایلنت نشود
-    try:
-        _run_broadcast_async_impl(admin_chat_id, preview_msg, resume_state, markup_arg, parse_mode_arg, forward_mode)
-    except Exception as e:
-        logger.error(f"Broadcast async fatal error: {e}")
-        try:
-            broadcast_bot = telebot.TeleBot(TOKEN)
-            broadcast_bot.send_message(admin_chat_id,
-                f"❌ خطای بحرانی در پخش همگانی: {e}",
-                reply_markup=admin_panel_back_markup())
-        except Exception:
-            pass
-
-def _run_broadcast_async_impl(admin_chat_id, preview_msg, resume_state=None, markup_arg=None, parse_mode_arg=None, forward_mode=None):
-    """پیاده‌سازی واقعی پخش همگانی — v3.23: پشتیبانی ادامه از محل قطع.
-    نسخه بهینه‌شده: ThreadPoolExecutor موازی، smart routing برای متن/رسانه.
-    markup_arg: دکمه‌های اینلاین منتقل‌شده از callback تأیید (قبل از پاک‌شدن state)."""
-    global broadcast_stop_flag
-    broadcast_stop_flag.clear()
-
-    # پارسر ارسال — فقط حالت تبلیغ «Markdown» است (قالب فضول‌گیری بولد دارد)
-    bc_parse_mode = parse_mode_arg or None
-
-    # ساخت نمونه مستقل TeleBot برای پخش همگانی
-    try:
-        broadcast_bot = telebot.TeleBot(TOKEN)
-    except Exception as e:
-        logger.error(f"Cannot create broadcast_bot: {e}")
-        return
-
-    # ── v3.23: حالت ادامه (resume) یا شروع تازه ──
-    if resume_state:
-        try:
-            done0 = max(0, int(resume_state.get('done', 0) or 0))
-            from_chat_id = int(resume_state.get('src_chat') or admin_chat_id)
-            message_id = int(resume_state.get('src_msg') or 0)
-            pre_sent = int(resume_state.get('sent', 0) or 0)
-            pre_blocked = int(resume_state.get('blocked', 0) or 0)
-            pre_failed = int(resume_state.get('failed', 0) or 0)
-            # v5.5: حالت فوروارد از state بازیابی می‌شود (پیش‌فرض کپی)
-            fwd_mode = resume_state.get('forward') or 'copy'
-        except Exception:
-            done0, from_chat_id, message_id, pre_sent, pre_blocked, pre_failed = 0, admin_chat_id, 0, 0, 0, 0
-            fwd_mode = 'copy'
-        users = db.get_broadcast_targets_offset(done0)
-        is_resume = True
-        # در حالت resume، اطلاعات dکمه‌ها رو از preview_msg نمی‌گیریم (چون None است)
-        # اما برای حفظ رفتار، در resume از دکمه‌ها استفاده نمی‌کنیم (resume معمولاً برای پیام‌های بدون دکمه است)
-        current_markup = None
-        use_one_shot = False
-        text_content = None
-    else:
-        done0 = 0
-        from_chat_id = None
-        message_id = None
-        pre_sent = pre_blocked = pre_failed = 0
-        users = db.get_broadcast_targets()
-        is_resume = False
-        # تشخیص نوع پیام برای smart routing
-        current_markup = get_broadcast_inline_markup()
-        if current_markup is None and markup_arg is not None:
-            # markup از callback تأیید آمده (قبل از پاک‌شدن state گرفته شده بود)
-            current_markup = markup_arg
-        is_text = hasattr(preview_msg, 'content_type') and preview_msg.content_type == 'text'
-        text_content = preview_msg.text if is_text else None
-        # v5.5: حالت فوروارد — پیش‌فرض کپی (بدون ذکر منبع)
-        fwd_mode = forward_mode if forward_mode in ('forward', 'copy') else 'copy'
-        # در حالت فوروارد، متن با دکمه هم از فوروارد استفاده می‌شود (سپس دکمه الصاق می‌شود)
-        use_one_shot = (is_text and current_markup is not None and text_content is not None
-                        and fwd_mode != 'forward')
-
-    if fwd_mode == 'forward':
-        logger.info("Broadcast: using FORWARD_MESSAGE strategy (with source attribution)")
-    elif use_one_shot:
-        logger.info("Broadcast: using ONE-SHOT send_message strategy (text + buttons)")
-    elif current_markup is not None:
-        logger.info("Broadcast: using TWO-STEP strategy (copy_message + editMessageReplyMarkup) for media with buttons")
-    else:
-        logger.info("Broadcast: using copy_message strategy (no buttons)")
-
-    total = done0 + len(users)
-    if len(users) == 0:
-        _bc_state_clear()
-        try:
-            broadcast_bot.send_message(admin_chat_id,
-                "✅ چیزی از پخش نیمه‌کاره برای ادامه نمانده بود." if is_resume
-                else "❌ هیچ کاربر فعالی برای ارسال وجود ندارد.",
-                reply_markup=admin_panel_back_markup())
-        except: pass
-        return
-
-    # منبع کپی — شروع تازه: پیام پیش‌نمایش | ادامه: اطلاعات ذخیره‌شده در دیتابیس
-    if not is_resume:
-        from_chat_id = preview_msg.chat.id
-        message_id = preview_msg.message_id
-    if not message_id:
-        _bc_state_clear()
-        try:
-            broadcast_bot.send_message(admin_chat_id, "⚠️ پیام منبع پخش نیمه‌کاره قابل بازیابی نیست — پخش لغو شد.",
-                             reply_markup=admin_panel_back_markup())
-        except: pass
-        return
-
-    # ارسال پیام پیشرفت
-    head = "♻️ *ادامهٔ پخش همگانی از محل قطع*" if is_resume else "📢 *شروع پخش همگانی*"
-    try:
-        progress_msg = broadcast_bot.send_message(admin_chat_id,
-            f"{head}\n"
-            f"👥 کل گیرنده‌ها: {to_persian_digits(total)}\n"
-            f"✅ ارسال موفق: {to_persian_digits(pre_sent)}\n"
-            f"📊 پیشرفت: {to_persian_digits(int(done0 * 100 / total) if total else 0)}٪\n"
-            f"⏱️ در حال ارسال...",
-            reply_markup=types.InlineKeyboardMarkup().add(
-                types.InlineKeyboardButton("⏹️ توقف ارسال", callback_data="broadcast_stop")
-            )
-        )
-        progress_msg_id = progress_msg.message_id
-    except Exception as e:
-        logger.error(f"Cannot send progress msg: {e}")
-        progress_msg_id = None
-
-    sent_cnt = pre_sent
-    blocked_cnt = pre_blocked
-    failed_cnt = pre_failed
-    start_time = time.time()
-    last_update = 0
-    processed_this_run = 0
-    skipped_cnt = 0
-
-    # آمار شمارش thread-safe
-    stats_lock = threading.Lock()
-    counters = {'sent': sent_cnt, 'blocked': blocked_cnt, 'failed': failed_cnt, 'processed': 0}
-
-    # v3.23: ثبت وضعیت اولیه برای resume
-    _bc_state_write(admin_chat_id, progress_msg_id, from_chat_id, message_id, total, done0, sent_cnt, blocked_cnt, failed_cnt, fwd_mode)
-
-    def send_to_user(uid):
-        """تابع worker برای ارسال به یک کاربر."""
-        if broadcast_stop_flag.is_set():
-            return ('skipped', uid)
-
-        # v5.1: لِین bulk — گیت هرگز توکن را به پخش نمی‌دهد اگر درخواست کاربر
-        # در صف باشد؛ نرخ پخش هم سقف جدا دارد (SEND_BULK_RATE_PER_SEC).
-        with bot_sender.priority(bot_sender.BULK):
-            result = _send_broadcast_single(
-                broadcast_bot, uid, from_chat_id, message_id,
-                reply_markup=current_markup,
-                is_text=use_one_shot,
-                text_content=text_content,
-                parse_mode=bc_parse_mode,
-                forward_mode=fwd_mode,
-            )
-
-        with stats_lock:
-            counters['processed'] += 1
-            if result == 'ok':
-                counters['sent'] += 1
-            elif result == 'blocked':
-                counters['blocked'] += 1
-                try:
-                    db.mark_user_blocked_bot(uid)
-                except: pass
-            else:
-                counters['failed'] += 1
-
-        return (result, uid)
-
-    # برای APIهای کندتر Bale، هشت worker نرخ مجاز گیت را بهتر پُر نگه می‌دارند.
-    # پنجرهٔ futures محدود است و همهٔ ارسال‌ها همچنان از گیت سراسری/اولویت BULK عبور می‌کنند.
-    workers = max(1, min(int(BROADCAST_WORKERS), 8))
-
-    def _submit_window(executor, pool, it, limit):
-        while len(pool) < limit:
-            uid = next(it, None)
-            if uid is None:
-                return False
-            pool[executor.submit(send_to_user, uid)] = uid
-        return True
-
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        it = iter(users)
-        pending = {}
-        window = max(8, workers * 8)
-        more = _submit_window(executor, pending, it, window)
-
-        while pending:
-            done_set, _ = wait(list(pending), timeout=1.0, return_when=FIRST_COMPLETED)
-            if broadcast_stop_flag.is_set():
-                # لغو کارهای در صف (کارهای در حال اجرا با پرچم stop خودشان برمی‌گردند)
-                for f in pending:
-                    f.cancel()
-                skipped_cnt = sum(1 for f in pending if not f.done())
-                pending.clear()
-                break
-
-            for future in done_set:
-                pending.pop(future, None)
-                try:
-                    result, uid = future.result()
-                    if result == 'skipped':
-                        skipped_cnt += 1
-                except Exception as e:
-                    logger.error("Broadcast worker error: %s", e)
-                    with stats_lock:
-                        counters['failed'] += 1
-                        counters['processed'] += 1
-
-                processed_this_run += 1
-            done_now = done0 + processed_this_run
-
-            # به‌روزرسانی پیام پیشرفت هر ۵ ثانیه + ثبت وضعیت resume
-            now = time.time()
-            if progress_msg_id and (now - last_update) > 5:
-                last_update = now
-                with stats_lock:
-                    sent_cnt = counters['sent']
-                    blocked_cnt = counters['blocked']
-                    failed_cnt = counters['failed']
-                    processed = done0 + counters['processed']
-                pct = int(processed * 100 / total) if total else 100
-                elapsed = now - start_time
-                speed = (processed - done0) / elapsed if elapsed > 0 else 0
-                remaining = (total - processed) / speed if speed > 0 else 0
-                try:
-                    broadcast_safe_edit_text(
-                        f"📢 *پخش همگانی در حال اجرا...*\n"
-                        f"👥 کل گیرنده‌ها: {to_persian_digits(total)}\n"
-                        f"✅ ارسال موفق: {to_persian_digits(sent_cnt)}\n"
-                        f"🚫 بلاک‌شده: {to_persian_digits(blocked_cnt)}\n"
-                        f"⚠️ خطا: {to_persian_digits(failed_cnt)}\n"
-                        f"📊 پیشرفت: {to_persian_digits(pct)}٪\n"
-                        f"⚡️ سرعت: {to_persian_digits(int(speed))} پیام/ثانیه\n"
-                        f"⏱️ زمان باقی‌مانده: ~{to_persian_digits(int(remaining))} ثانیه",
-                        admin_chat_id, progress_msg_id,
-                        reply_markup=types.InlineKeyboardMarkup().add(
-                            types.InlineKeyboardButton("⏹️ توقف ارسال", callback_data="broadcast_stop")
-                        )
-                    )
-                except: pass
-                # v3.23: ثبت پیشرفت هم‌زمان با گزارش
-                _bc_state_write(admin_chat_id, progress_msg_id, from_chat_id, message_id, total, done_now, sent_cnt, blocked_cnt, failed_cnt, fwd_mode)
-            elif processed_this_run and (processed_this_run % 200) == 0:
-                # v3.23: ثبت پیشرفت هر ۲۰۰ پیام
-                with stats_lock:
-                    sent_cnt = counters['sent']
-                    blocked_cnt = counters['blocked']
-                    failed_cnt = counters['failed']
-                _bc_state_write(admin_chat_id, progress_msg_id, from_chat_id, message_id, total, done_now, sent_cnt, blocked_cnt, failed_cnt, fwd_mode)
-
-            # v5.1: پنجرهٔ بعدی فقط وقتی صف سبک شد (حافظهٔ ثابت در پخش ۹۰۰۰ نفره)
-            if more and not broadcast_stop_flag.is_set():
-                more = _submit_window(executor, pending, it, window)
-
-    # اگه توقف نشده، آمار نهایی رو از counters بگیر
-    with stats_lock:
-        sent_cnt = counters['sent']
-        blocked_cnt = counters['blocked']
-        failed_cnt = counters['failed']
-
-    elapsed_total = time.time() - start_time
-    was_stopped = broadcast_stop_flag.is_set()
-    broadcast_stop_flag.clear()
-    # v3.23: پایان/توقف پخش — وضعیت resume پاک می‌شود (توقف دستی = تصمیم ادمین)
-    _bc_state_clear()
-
-    # حذف پیام پیشرفت
-    if progress_msg_id:
-        try:
-            broadcast_bot.delete_message(admin_chat_id, progress_msg_id)
-        except: pass
-
-    # ذخیره آمار در دیتابیس
-    success_rate = int(sent_cnt * 100 / total) if total else 0
-    try:
-        with db._lock:
-            db.conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                ("last_broadcast_stats", f"{sent_cnt}/{total} ({success_rate}%)")
-            )
-            # v5.4: زمان پخش برای نمایش در داشبورد
-            db.conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                ("last_broadcast_at", str(int(time.time())))
-            )
-            db.conn.commit()
-    except: pass
-    # v3.23: کش آمار کهنه شده (آخرین پخش) بی‌اعتبار شود
-    try:
-        db.invalidate_stats_cache()
-    except Exception:
-        pass
-
-    # گزارش نهایی به ادمین
-    summary = (
-        f"{'⏹️ پخش همگانی متوقف شد' if was_stopped else '✅ پخش همگانی پایان یافت'}\n"
-        f"{'♻️ (از محل قطع قبلی ادامه یافت)' if is_resume else ''}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👥 کل گیرنده‌ها: {to_persian_digits(total)}\n"
-        f"✅ ارسال موفق: {to_persian_digits(sent_cnt)}\n"
-        f"🚫 بلاک‌کننده‌ها (کاربرانی که ربات را بلاک کرده‌اند): {to_persian_digits(blocked_cnt)}\n"
-        f"⚠️ خطاهای دیگر: {to_persian_digits(failed_cnt)}\n"
-        f"⏭️ رد‌شده (به‌خاطر توقف): {to_persian_digits(skipped_cnt)}\n"
-        f"📊 نرخ موفقیت: {to_persian_digits(success_rate)}٪\n"
-        f"⏱️ زمان کل: {to_persian_digits(int(elapsed_total))} ثانیه\n"
-        f"⚡️ سرعت میانگین: {to_persian_digits(int((total - done0) / elapsed_total if elapsed_total > 0 else 0))} پیام/ثانیه\n"
-        f"🔧 روش ارسال: {'فوروارد با ذکر منبع' if fwd_mode == 'forward' else ('one-shot (متن)' if use_one_shot else 'copy_message' + (' + edit' if current_markup else ''))}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💡 کاربران بلاک‌کننده به‌صورت خودکار از پخش‌های بعدی حذف می‌شوند."
-    )
-    try:
-        broadcast_bot.send_message(admin_chat_id, summary, reply_markup=admin_panel_back_markup())
-    except: pass
 
 # ====== سیستم سطح‌بندی XP ======
 # XP لازم برای رفتن از سطح (L-1) به L = 100 × L
@@ -4388,9 +3581,7 @@ def _start_cmd_impl(message):
             total_users = db.conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()['c']
         except Exception:
             total_users = 0
-        if total_users < 100:
-            with _restore_pending_lock:
-                _restore_pending = True
+        if total_users < 100 and _begin_restore():
             try:
                 bot.send_message(ADMIN_ID,
                     f"⚠️ *هشدار بازیابی دیتابیس*\n\n"
@@ -4619,129 +3810,23 @@ def _start_cmd_impl(message):
             else:
                 bot.reply_to(message, texts.WELCOME.format(link=user_link(user_id)), reply_markup=main_menu(user_id))
 
-# ====== پخش همگانی (با استفاده از lock + کیبورد معمولی) ======
-# همه نوع محتوا پشتیبانی می‌شود: متن، عکس، ویدیو، صدا، ویس، گیف، استیکر، فایل، موقعیت، تماس و غیر
-# نکته: اگه در حالت انتظار دکمه‌ها (broadcast_awaiting_buttons) باشیم، این هندلر پیام‌های متنی
-# را نمی‌گیرد تا به‌جای محتوای پخش، به‌عنوان تعریف دکمه پردازش شوند.
+# ====== پخش همگانی — پیش از هندلرهای عمومی متن و رسانه ======
+broadcast_panel = BroadcastPanel(bot, parse_button_definitions, _build_ad_message, admin_panel_back_markup)
+
+
+def _is_broadcast_input(message):
+    return (message.chat.id == ADMIN_ID and getattr(message.from_user, "id", None) == ADMIN_ID
+            and broadcast_panel.accepts(message.chat.id))
+
+
 @bot.message_handler(
-    func=lambda msg: broadcast_mode
-                     and msg.chat.id == broadcast_admin_chat
-                     and not broadcast_awaiting_buttons
-                     and not (msg.text and (
-                         msg.text == '👁 مشاهده پیش‌نمایش'
-                         or msg.text == '❌ لغو'
-                         or msg.text == '➕ افزودن دکمه اینلاین'
-                         or msg.text == '🗑 حذف دکمه‌ها'
-                     )),
+    func=_is_broadcast_input,
     content_types=['text', 'photo', 'video', 'document', 'audio', 'voice',
                    'animation', 'video_note', 'sticker', 'contact', 'location', 'venue']
 )
-def _is_forwarded_message(message):
-    """v5.5: تشخیص پیام فوروارد‌شده — بلوکی که مبدا فوروارد شده باشد."""
-    try:
-        return bool(getattr(message, "forward_from_chat", None)
-                    or getattr(message, "forward_from_user", None)
-                    or getattr(message, "forward_date", None))
-    except Exception:
-        return False
-
-
-def _send_forward_choice_question(chat_id):
-    """v5.5: سؤال انتخاب «فوروارد با ذکر منبع» یا «بدون ذکر منبع» به ادمین.
-
-    پیام فوروارد‌شده را ربات نمی‌تواند هم‌زمان با کیبورد معمولی (reply keyboard)
-    دربی‌اورد کند — سؤال در یک پیام جداگانه با دکمه‌های اینلاین ارسال می‌شود و
-    انتخاب ادمین در broadcast_forward_mode ثبت می‌گردد. برمی‌گرداند: message_id یا None."""
-    try:
-        markup = types.InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            types.InlineKeyboardButton("🔁 فوروارد با ذکر منبع", callback_data="broadcast_fwd_forward"),
-            types.InlineKeyboardButton("📋 بدون ذکر منبع", callback_data="broadcast_fwd_copy"),
-        )
-        sent = bot.send_message(
-            chat_id,
-            "📨 پیام منبع پخش یک پیام «فوروارد‌شده» است.\n\n"
-            "🚨 لطفاً انتخاب کنید که این پیام چطور به کاربران ارسال شود:\n"
-            "• 🔁 **فوروارد با ذکر منبع** — پیام با سربرگ اصلی به کاربران می‌رسد.\n"
-            "• 📋 **بدون ذکر منبع** — پیام به‌صورت کپی بدون ذکر مبدا (همان حالت قبلی) ارسال می‌شود.\n\n"
-            "در صورت عدم انتخاب، پیش‌فرض «بدون ذکر منبع» اعمال می‌شود.",
-            reply_markup=markup,
-            parse_mode="Markdown",
-        )
-        return sent.message_id if sent and hasattr(sent, "message_id") else None
-    except Exception as e:
-        logger.error(f"forward choice question error: {e}")
-        return None
-
-
 def broadcast_handler(message):
-    global broadcast_preview_msg, broadcast_inline_markup, broadcast_preview_sent_msg_id
-    is_fwd = _is_forwarded_message(message)
-    with broadcast_lock:
-        if not broadcast_mode:
-            return
-        if broadcast_started_at and (time.time() - broadcast_started_at > BROADCAST_TIMEOUT):
-            set_broadcast_mode(False)
-            # رفع باگ: wrap در try/except
-            try:
-                bot.reply_to(message, "⏱️ زمان حالت پخش همگانی قبلاً به پایان رسیده بود و خودکار لغو شد.")
-            except Exception as e:
-                logger.error(f"broadcast timeout notify error: {e}")
-            return
+    broadcast_panel.receive(message)
 
-        # اگه پیام پیش‌نمایش قبلی وجود داره، پاکش کن
-        old_preview_id = broadcast_preview_sent_msg_id
-        broadcast_preview_msg = message
-        # هر بار پیام جدید، دکمه‌های قبلی رو پاک کن
-        broadcast_inline_markup = None
-        broadcast_preview_sent_msg_id = None
-        # v5.5: پیام منبع جدید — انتخاب قبلی فوروارد پاک می‌شود (پیش‌فرض بعدی: کپی)
-        clear_broadcast_forward_mode()
-        # v3.19: ددلاین ۵ دقیقه‌ای برای مرحلهٔ تأیید — اگر ادمین تأیید نکند،
-        # watcher خودکار لغو می‌کند و کیبورد تأیید جمع می‌شود (جلوگیری از هنگ/کرش)
-        global broadcast_confirm_deadline
-        broadcast_confirm_deadline = time.time() + BROADCAST_TIMEOUT
-        total_users = len(db.get_broadcast_targets())
-
-    # حذف پیام پیش‌نمایش قبلی (اگه بود)
-    if old_preview_id:
-        try:
-            bot.delete_message(message.chat.id, old_preview_id)
-        except Exception:
-            pass
-
-    # ارسال پیش‌نمایش به ادمین (با دکمه‌های فعلی — در اینجا هیچ‌چیز الصاق نمی‌شه چون inline_markup=None شد)
-    preview_msg_id = send_preview_to_admin(message.chat.id, message, inline_markup=None)
-
-    if preview_msg_id:
-        set_broadcast_preview_sent_msg_id(preview_msg_id)
-        preview_status_line = "👁 پیش‌نمایش بالا برای شما ارسال شد."
-    else:
-        preview_status_line = "⚠️ ارسال پیش‌نمایش ناموفق بود — ولی پیام ذخیره شد."
-
-    # v5.5: اگر پیام منبع فوروارد است، از ادمین بپرسیم فوروارد شود یا بدون ذکر منبع
-    fwd_note = ""
-    if is_fwd:
-        q_id = _send_forward_choice_question(message.chat.id)
-        if q_id:
-            set_broadcast_forward_mode(None, q_id)
-        fwd_note = "\n📨 این پیام فوروارد است — برای انتخاب نوع ارسال، دکمه‌های روی پیام سؤال را بزنید."
-
-    # کیبورد معمولی با گزینه‌های مشاهده پیش‌نمایش / افزودن دکمه / لغو
-    markup = broadcast_preview_keyboard(total_users)
-    # رفع باگ: wrap در try/except
-    try:
-        bot.reply_to(message,
-            f"📢 *پیام پخش همگانی دریافت شد*\n\n"
-            f"{preview_status_line}\n\n"
-            f"👥 این پیام برای {to_persian_digits(total_users)} کاربر ارسال خواهد شد.\n\n"
-            f"{fwd_note}\n"
-            f"🔘 برای افزودن دکمه اینلاین به پیام، گزینه «➕ افزودن دکمه اینلاین» را بزنید.\n"
-            f"👁 برای مشاهده دوباره پیش‌نمایش، «مشاهده پیش‌نمایش» را بزنید.\n"
-            f"⏳ اگر تا {BROADCAST_TIMEOUT//60} دقیقه تأیید نکنی، ارسال خودکار لغو می‌شود.",
-            reply_markup=markup)
-    except Exception as e:
-        logger.error(f"broadcast preview reply error: {e}")
 
 def _send_anon_report_to_admin(sender_id, receiver_id, text, is_reply=False):
     # v4.2 (fozol-pro): منسوخ — آرشیو پیام‌های ناشناس به‌جای PV ادمین، در پنل ادمین مینی‌اپ است.
@@ -4786,149 +3871,6 @@ def _text_handler_inner(message):
                      args=(chat_id, message.from_user.first_name, message.from_user.username),
                      daemon=True).start()
     text = message.text.strip()
-
-    # ====== حالت تبلیغ: دریافت لینک تبلیغ از سوپرادمین ======
-    # (این حالت قبل از شروع broadcast_mode است — لینک باید متن خالص باشد)
-    if chat_id == ADMIN_ID and get_broadcast_ad_awaiting_link():
-        if text == "❌ لغو":
-            set_broadcast_ad_awaiting_link(False)
-            set_broadcast_ad_started_at(None)
-            set_broadcast_ad_link(None)
-            try:
-                bot.send_message(chat_id, "❌ حالت تبلیغ لغو شد.", reply_markup=types.ReplyKeyboardRemove())
-            except Exception:
-                pass
-            return
-        url = text
-        if not (url.startswith('http://') or url.startswith('https://')):
-            try:
-                bot.send_message(chat_id,
-                    "❌ لینک نامعتبر است! لینک باید با `http://` یا `https://` شروع شود.\n\n"
-                    "دوباره لینک را بفرستید یا «❌ لغو» را بزنید.",
-                    reply_markup=types.ReplyKeyboardMarkup(
-                        row_width=1, resize_keyboard=True, one_time_keyboard=False
-                    ).add(types.KeyboardButton("❌ لغو")),
-                    parse_mode="Markdown")
-            except Exception:
-                pass
-            return
-        # لینک معتبر — بستن حالت انتظار و ساخت/ارسال نمونه
-        set_broadcast_ad_awaiting_link(False)
-        set_broadcast_ad_started_at(None)
-        _start_ad_broadcast(chat_id, url)
-        return
-
-    # ====== هندلینگ کیبورد معمولی پخش همگانی (مشاهده پیش‌نمایش / افزودن دکمه / حذف دکمه / لغو) ======
-    if chat_id == ADMIN_ID and broadcast_mode and broadcast_preview_msg:
-        # ----- حالت انتظار دکمه‌ها: متن دریافتی به‌عنوان تعریف دکمه‌ها پردازش می‌شود -----
-        if broadcast_awaiting_buttons:
-            # در حالت انتظار دکمه، تنها «❌ لغو» اتمام‌دهنده است
-            if text == "❌ لغو":
-                set_broadcast_awaiting_buttons(False)
-                total_users = len(db.get_broadcast_targets())
-                markup = broadcast_preview_keyboard(total_users)
-                bot.send_message(chat_id,
-                    "❌ افزودن دکمه‌ها لغو شد.\n"
-                    "می‌توانید دوباره دکمه‌ها را اضافه کنید یا پیش‌نمایش را ببینید.",
-                    reply_markup=markup)
-                return
-            # پردازش تعریف دکمه‌ها
-            success, result = parse_button_definitions(text)
-            if not success:
-                # خطا — دوباره از ادمین بخواه
-                bot.send_message(chat_id,
-                    result + "\n\nلطفاً دوباره دکمه‌ها را به‌فرمت صحیح بفرستید یا روی «❌ لغو» بزنید.",
-                    reply_markup=types.ReplyKeyboardMarkup(
-                        row_width=1, resize_keyboard=True, one_time_keyboard=True
-                    ).add(types.KeyboardButton("❌ لغو")))
-                return
-            # دکمه‌ها با موفقیت ساخته شد
-            set_broadcast_inline_markup(result)
-            set_broadcast_awaiting_buttons(False)
-            total_users = len(db.get_broadcast_targets())
-            markup = broadcast_preview_keyboard(total_users)
-
-            # حذف پیش‌نمایش قبلی
-            delete_preview_message(chat_id)
-
-            # ارسال پیش‌نمایش جدید با دکمه‌های اینلاین (با editMessageReplyMarkup)
-            preview_msg_id = send_preview_to_admin(chat_id, broadcast_preview_msg, inline_markup=result)
-            if preview_msg_id:
-                set_broadcast_preview_sent_msg_id(preview_msg_id)
-                preview_status = "👁 پیش‌نمایش بالا با دکمه‌های اینلاین الصاق‌شده ارسال شد."
-            else:
-                preview_status = "⚠️ ارسال پیش‌نمایش ناموفق بود، اما دکمه‌ها ذخیره شدند."
-
-            bot.send_message(chat_id,
-                f"✅ {to_persian_digits(len(result.keyboard))} دکمه اینلاین به پیام الصاق شد.\n\n"
-                f"{preview_status}\n\n"
-                f"اگر همه چیز درست است، روی دکمه «✅ تأیید و ارسال به همه» زیر پیام بزنید.",
-                reply_markup=markup)
-            return
-
-        # ----- دکمه‌های کنترلی کیبورد معمولی -----
-        if text == "👁 مشاهده پیش‌نمایش":
-            # حذف پیش‌نمایش قبلی
-            delete_preview_message(chat_id)
-
-            # ارسال پیش‌نمایش جدید
-            current_markup = get_broadcast_inline_markup()
-            preview_msg_id = send_preview_to_admin(chat_id, broadcast_preview_msg, inline_markup=current_markup)
-            if preview_msg_id:
-                set_broadcast_preview_sent_msg_id(preview_msg_id)
-                bot.send_message(chat_id,
-                    "👁 پیش‌نمایش بالا برای شما ارسال شد.\n"
-                    "اگر همه چیز درست است، روی دکمه «✅ تأیید و ارسال به همه» زیر پیام بزنید.",
-                    reply_markup=broadcast_preview_keyboard(len(db.get_broadcast_targets())))
-            else:
-                bot.send_message(chat_id,
-                    "⚠️ ارسال پیش‌نمایش ناموفق بود. دوباره تلاش کنید.")
-            return
-        elif text == "❌ لغو":
-            # حذف پیش‌نمایش قبلی
-            delete_preview_message(chat_id)
-            set_broadcast_mode(False)
-            bot.send_message(chat_id, "❌ ارسال همگانی لغو شد.", reply_markup=types.ReplyKeyboardRemove())
-            return
-        elif text == "➕ افزودن دکمه اینلاین":
-            # ورود به حالت انتظار تعریف دکمه‌ها
-            set_broadcast_awaiting_buttons(True)
-            instructions = (
-                "🔘 *افزودن دکمه اینلاین*\n\n"
-                "هر خط یک دکمه است. مقصد می‌تواند لینک یا یک عملیات امن داخل ربات باشد:\n\n"
-                "`متن دکمه|https://example.com`\n"
-                "`متن دکمه|bot:my_link_show`\n\n"
-                "نمونهٔ ترکیبی:\n"
-                "`🔍 تلهٔ من|bot:my_link_show`\n"
-                "`📋 لیست فضول‌ها|bot:snooplist_page_1`\n"
-                "`🌐 سایت ما|https://example.com`\n"
-                "`🏠 خانه|bot:main_menu`\n\n"
-                "• حداکثر ۲۰ دکمه؛ هر دکمه در یک ردیف\n"
-                "• عملیات `bot:` فقط از فهرست مجاز پذیرفته می‌شود؛ شناسه‌های دیگر مسدودند."
-            )
-            bot.send_message(chat_id, instructions,
-                reply_markup=types.ReplyKeyboardMarkup(
-                    row_width=1, resize_keyboard=True, one_time_keyboard=False
-                ).add(types.KeyboardButton("❌ لغو")),
-                parse_mode="Markdown")
-            return
-        elif text == "🗑 حذف دکمه‌ها":
-            set_broadcast_inline_markup(None)
-            total_users = len(db.get_broadcast_targets())
-            markup = broadcast_preview_keyboard(total_users)
-            # حذف پیش‌نمایش قبلی
-            delete_preview_message(chat_id)
-            # ارسال پیش‌نمایش جدید بدون دکمه
-            preview_msg_id = send_preview_to_admin(chat_id, broadcast_preview_msg, inline_markup=None)
-            if preview_msg_id:
-                set_broadcast_preview_sent_msg_id(preview_msg_id)
-                preview_status = "👁 پیش‌نمایش بدون دکمه ارسال شد."
-            else:
-                preview_status = "⚠️ ارسال پیش‌نمایش ناموفق بود."
-            bot.send_message(chat_id,
-                f"🗑 دکمه‌های اینلاین حذف شدند.\n{preview_status}",
-                reply_markup=markup)
-            return
 
     state = get_user_state(chat_id)
     if state is not None:
@@ -5836,17 +4778,6 @@ def photo_handler(message):
     # رفع باگ: ثبت پیام برای آمار 24 ساعته
     record_message(message.from_user.id)
 
-    # اگه در حالت پخش همگانی هستیم و فرستنده ادمین است، این هندلر نباید کاری کنه
-    # (broadcast_handler باید این پیام رو بگیره — ولی اگه اینجا رسیدیم یعنی اون نگرفته)
-    with broadcast_lock:
-        if broadcast_mode and chat_id == broadcast_admin_chat and not broadcast_awaiting_buttons:
-            logger.warning("photo_handler: broadcast_mode is active but broadcast_handler didn't catch this photo — delegating manually")
-            try:
-                broadcast_handler(message)
-            except Exception as e:
-                logger.error(f"photo_handler → broadcast_handler delegation error: {e}")
-            return
-
     if db.is_blocked(chat_id):
         return
     db.sync_user_profile(chat_id, message.from_user.first_name, message.from_user.username)
@@ -5924,16 +4855,6 @@ def file_handler_support(message):
         return
     # رفع باگ: ثبت پیام برای آمار 24 ساعته
     record_message(message.from_user.id)
-
-    # اگه در حالت پخش همگانی هستیم و فرستنده ادمین است، این هندلر نباید کاری کنه
-    with broadcast_lock:
-        if broadcast_mode and chat_id == broadcast_admin_chat and not broadcast_awaiting_buttons:
-            logger.warning(f"file_handler_support: broadcast_mode is active but broadcast_handler didn't catch this {message.content_type} — delegating manually")
-            try:
-                broadcast_handler(message)
-            except Exception as e:
-                logger.error(f"file_handler_support → broadcast_handler delegation error: {e}")
-            return
 
     if db.is_blocked(chat_id):
         return
@@ -7139,7 +6060,6 @@ def callback_handler(call):
         telemetry(lambda: db.log_usage_event("cb", _data, _ms))
 
 def _callback_handler_impl(call):
-    global broadcast_mode, broadcast_admin_chat, broadcast_preview_msg, broadcast_started_at
     _t0 = time.time()  # v4.7: رفع NameError تله‌متری در مسیر خطا
     chat_id = call.message.chat.id
     user_id = call.from_user.id
@@ -7170,6 +6090,17 @@ def _callback_handler_impl(call):
                 bot.answer_callback_query(call.id, "⛔ حساب شما مسدود شده است.", show_alert=True)
                 return
 
+
+            # عملیات پخش مثل بقیهٔ پنل ادمین نباید منتظر بررسی عضویت کانال بماند.
+            if data in ("admin_broadcast", "admin_ad_mode") or data.startswith(("broadcast_", "bc_resume_")):
+                if user_id != ADMIN_ID or chat_id != ADMIN_ID:
+                    bot.answer_callback_query(call.id, "⛔")
+                    return
+                if _restore_pending and data in ("admin_broadcast", "admin_ad_mode", "bc_resume_go", "broadcast_confirm"):
+                    bot.answer_callback_query(call.id, "اول با /cancel از حالت بازیابی دیتابیس خارج شوید.", show_alert=True)
+                    return
+                broadcast_panel.callback(call)
+                return
 
             force_check_exceptions = ["main_menu", "cancel_state"]
             is_admin = data.startswith("admin_") or data in [
@@ -7774,7 +6705,9 @@ def _callback_handler_impl(call):
                 if user_id != ADMIN_ID:
                     bot.answer_callback_query(call.id, "⛔")
                     return
-                _set_restore_pending(True)
+                if not _begin_restore():
+                    bot.answer_callback_query(call.id, "ابتدا پخش همگانی را لغو کنید یا تا پایان ارسال صبر کنید.", show_alert=True)
+                    return
                 bot.answer_callback_query(call.id)
                 bot.send_message(chat_id,
                                  "📤 لطفاً فایل bot_data.db را همین‌جا ارسال کنید.\n"
@@ -8838,58 +7771,6 @@ def _callback_handler_impl(call):
                         pass
                 return
 
-            if data == "admin_broadcast":
-                if user_id != ADMIN_ID:
-                    bot.answer_callback_query(call.id, "⛔")
-                    return
-                set_broadcast_mode(True, chat_id, None, time.time())
-                bot.answer_callback_query(call.id)
-                markup = types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("❌ لغو حالت پخش همگانی", callback_data="broadcast_mode_cancel"))
-                bot.send_message(chat_id,
-                    "📢 *حالت پخش همگانی فعال شد!*\n\n"
-                    f"⏳ اگر تا {BROADCAST_TIMEOUT//60} دقیقه دیگر پیامی نفرستید، این حالت خودکار لغو خواهد شد.\n\n"
-                    "برای لغو فوری همین حالا، دکمهٔ زیر را بزنید.",
-                    reply_markup=markup)
-                return
-
-            # ----- حالت تبلیغ: سوپرادمین لینک می‌دهد؛ پیام فضول‌گیری با دکمه‌های تبلیغاتی برای همه می‌رود -----
-            if data == "admin_ad_mode":
-                if user_id != ADMIN_ID:
-                    try: bot.answer_callback_query(call.id, "⛔")
-                    except Exception: pass
-                    return
-                with broadcast_lock:
-                    busy = broadcast_mode
-                if busy:
-                    try: bot.answer_callback_query(call.id, "اول پخش همگانی فعلی را لغو/تأیید کنید.", show_alert=True)
-                    except Exception: pass
-                    return
-                # پاک‌سازی کامل state قبلی (شامل متغیرهای تبلیغ) و ورود به حالت دریافت لینک
-                set_broadcast_mode(False)
-                set_broadcast_ad_awaiting_link(True)
-                set_broadcast_ad_started_at(time.time())
-                try: bot.answer_callback_query(call.id)
-                except Exception: pass
-                ad_prompt = (
-                    "📣 *حالت تبلیغ*\n\n"
-                    "لینک تبلیغ خود را ارسال کنید — مثلاً:\n"
-                    "`https://github.com/TheMeg11/`\n\n"
-                    "• لینک باید با `http://` یا `https://` شروع شود\n"
-                    "• پیام فضول‌گیری («یه فضول روی لینک شما کلیک کرد!») در همان قالب اصلی برای همه ارسال می‌شود\n"
-                    "• تمام دکمه‌های پیام به لینک شما اشاره می‌کنند\n"
-                    "• اول یک نمونه برای خودتان ارسال می‌شود تا تأیید کنید\n\n"
-                    "برای لغو، «❌ لغو» را بزنید."
-                )
-                try:
-                    bot.send_message(chat_id, ad_prompt,
-                        reply_markup=types.ReplyKeyboardMarkup(
-                            row_width=1, resize_keyboard=True, one_time_keyboard=False
-                        ).add(types.KeyboardButton("❌ لغو")),
-                        parse_mode="Markdown")
-                except Exception as e:
-                    logger.error(f"ad mode prompt error: {e}")
-                return
-
             if data == "admin_support_list":
                 # حذف شد — طبق درخواست، دکمه پشتیبانی‌ها از منوی ادمین حذف شده.
                 # اما برای backward-compatibility کالبک رو نگه می‌داریم.
@@ -8972,148 +7853,6 @@ def _callback_handler_impl(call):
                 bot.answer_callback_query(call.id, "✅ کانال حذف شد.")
                 data = "admin_forced_ads"
                 continue
-
-            # ----- پخش همگانی -----
-            # broadcast_confirm و broadcast_cancel حذف شدند — با کیبورد معمولی هندل می‌شن
-            if data == "broadcast_mode_cancel":
-                if user_id != ADMIN_ID:
-                    bot.answer_callback_query(call.id, "⛔")
-                    return
-                set_broadcast_mode(False)
-                bot.answer_callback_query(call.id, "لغو شد.")
-                safe_edit_text("❌ حالت پخش همگانی لغو شد.", chat_id, call.message.message_id, reply_markup=admin_panel_back_markup())
-                return
-
-            if data == "broadcast_stop":
-                if user_id != ADMIN_ID:
-                    try: bot.answer_callback_query(call.id, "⛔")
-                    except Exception: pass
-                    return
-                broadcast_stop_flag.set()
-                # مقاوم‌سازی: callback منقضی/تکراری نباید جریان توقف را بشکند
-                try: bot.answer_callback_query(call.id, "⏹️ درخواست توقف ارسال شد. چند ثانیه طول می‌کشد...")
-                except Exception: pass
-                return
-
-            # ----- v5.5: انتخاب «فوروارد با ذکر منبع» یا «بدون ذکر منبع» برای پیام فوروارد‌شده -----
-            if data in ("broadcast_fwd_forward", "broadcast_fwd_copy"):
-                if user_id != ADMIN_ID:
-                    try: bot.answer_callback_query(call.id, "⛔")
-                    except Exception: pass
-                    return
-                mode = "forward" if data == "broadcast_fwd_forward" else "copy"
-                # چک اینکه حالت پخش همگانی فعال و پیام منبع معتبره
-                with broadcast_lock:
-                    fwd_ok = bool(broadcast_mode and broadcast_preview_msg)
-                if not fwd_ok:
-                    try: bot.answer_callback_query(call.id, "❌ حالت پخش همگانی فعال نیست.", show_alert=True)
-                    except Exception: pass
-                    return
-                set_broadcast_forward_mode(mode)
-                label = "🔁 فوروارد با ذکر منبع انتخاب شد" if mode == "forward" else "📋 بدون ذکر منبع (کپی) انتخاب شد"
-                # ویرایش پیام سؤال به پاسخ تأیید + پاک‌سازی کیبورد
-                try:
-                    q_id = broadcast_fwd_question_msg_id
-                    if q_id:
-                        bot.edit_message_text(f"✅ {label}", chat_id, q_id, reply_markup=types.ReplyKeyboardRemove())
-                except Exception:
-                    pass
-                try: bot.answer_callback_query(call.id, label)
-                except Exception: pass
-                return
-
-            # ----- تأیید ارسال به همه (از روی پیام پیش‌نمایش) -----
-            if data == "broadcast_confirm_send_all":
-                if user_id != ADMIN_ID:
-                    try: bot.answer_callback_query(call.id, "⛔")
-                    except Exception: pass
-                    return
-                # چک اینکه پیام پیش‌نمایش هنوز معتبره
-                preview_msg = None
-                current_markup = None
-                bc_parse_mode = None
-                fwd_mode = "copy"  # v5.5: پیش‌فرض بدون ذکر منبع (همان حالت فعلی)
-                with broadcast_lock:
-                    if not broadcast_mode or not broadcast_preview_msg:
-                        try: bot.answer_callback_query(call.id, "❌ حالت پخش همگانی فعال نیست.", show_alert=True)
-                        except Exception: pass
-                        return
-                    preview_msg = broadcast_preview_msg
-                    current_markup = broadcast_inline_markup
-                    bc_parse_mode = broadcast_parse_mode
-                    # v5.5: انتخاب ادمین برای پیام فوروارد‌شده (بدون انتخاب = کپی)
-                    if broadcast_forward_mode in ("forward", "copy"):
-                        fwd_mode = broadcast_forward_mode
-
-                # v5.5: شناسهٔ پیام سؤال را قبل از set_broadcast_mode(False) بگیر —
-                # آن تابع (به‌دلیل ریست حالت) خود شناسهٔ سؤال را نیز None می‌کند
-                q_id = broadcast_fwd_question_msg_id
-                # شروع ارسال
-                set_broadcast_mode(False, None, preview_msg, None)
-                clear_broadcast_forward_mode()
-                if q_id:
-                    try:
-                        bot.delete_message(chat_id, q_id)
-                    except Exception:
-                        pass
-
-                # حذف کیبورد معمولی
-                try:
-                    bot.send_message(chat_id, "🚀 شروع ارسال همگانی...", reply_markup=types.ReplyKeyboardRemove())
-                except Exception:
-                    pass
-
-                # جلوگیری از کلیک دوبار روی دکمه (القاء loading روی callback)
-                # مقاوم‌سازی: callback منقضی/تکراری نباید استارت thread پخش را بشکند —
-                # (بدون این try/except، خطای ۴۰۰ قبل از Thread.start() جریان را سایلنت خراب می‌کند)
-                try:
-                    bot.answer_callback_query(call.id, "🚀 شروع ارسال...")
-                except Exception:
-                    pass
-
-                # شروع ارسال در thread جداگانه با نمونه مستقل TeleBot
-                # (bc_parse_mode: فقط حالت تبلیغ Markdown است — قبل از پاک‌شدن state گرفته شد;
-                #  fwd_mode: انتخاب فوروارد ادمین — v5.5)
-                threading.Thread(
-                    target=_run_broadcast_async,
-                    args=(chat_id, preview_msg, current_markup, bc_parse_mode, fwd_mode),
-                    daemon=True
-                ).start()
-                return
-
-            # ----- v3.23: ادامه/لغو پخش همگانی نیمه‌کاره (بعد از ری‌استارت) -----
-            if data == "bc_resume_go":
-                if user_id != ADMIN_ID:
-                    try: bot.answer_callback_query(call.id, "⛔")
-                    except Exception: pass
-                    return
-                st = _bc_state_read()
-                if not st:
-                    try: bot.answer_callback_query(call.id, "پخش نیمه‌کاره‌ای برای ادامه نیست.")
-                    except Exception: pass
-                    return
-                # مقاوم‌سازی: callback منقضی نباید استارت resume را بشکند
-                try: bot.answer_callback_query(call.id, "▶️ ادامهٔ پخش از محل قطع...")
-                except Exception: pass
-                try:
-                    bot.edit_message_text("▶️ ادامهٔ پخش همگانی آغاز شد...", chat_id, call.message.message_id)
-                except Exception:
-                    pass
-                threading.Thread(target=_run_broadcast_async, args=(ADMIN_ID, None, st), daemon=True).start()
-                return
-            if data == "bc_resume_cancel":
-                if user_id != ADMIN_ID:
-                    try: bot.answer_callback_query(call.id, "⛔")
-                    except Exception: pass
-                    return
-                _bc_state_clear()
-                try: bot.answer_callback_query(call.id, "لغو شد.")
-                except Exception: pass
-                try:
-                    bot.edit_message_text("🗑 پخش نیمه‌کاره لغو شد.", chat_id, call.message.message_id)
-                except Exception:
-                    pass
-                return
 
             # ----- دکمه‌های عمومی -----
             if data == "my_link_show":
@@ -10972,61 +9711,13 @@ def remind_inactive_users():
             logger.error(f"Inactive reminder loop error: {e}")
 
 def broadcast_timeout_watcher():
-    global broadcast_mode, broadcast_admin_chat, broadcast_preview_msg, broadcast_started_at, broadcast_confirm_deadline
-    global broadcast_inline_markup, broadcast_awaiting_buttons, broadcast_preview_sent_msg_id
-    global broadcast_parse_mode, broadcast_ad_awaiting_link, broadcast_ad_link, broadcast_ad_started_at
     while True:
         time.sleep(15)
         try:
-            # ── v3.19: تایم‌اوت مرحلهٔ تأیید (پیش‌نمایش داده شده ولی تأیید نشده) ──
-            notify_chat = None
-            with broadcast_lock:
-                if (broadcast_mode and broadcast_preview_msg and broadcast_confirm_deadline
-                        and time.time() > broadcast_confirm_deadline):
-                    broadcast_mode = False
-                    broadcast_admin_chat, notify_chat = None, broadcast_admin_chat
-                    broadcast_preview_msg = None
-                    broadcast_started_at = None
-                    broadcast_confirm_deadline = None
-                    # reset متغیرهای جدید broadcast — هم‌راستا با set_broadcast_mode(False)
-                    broadcast_inline_markup = None
-                    broadcast_awaiting_buttons = False
-                    broadcast_preview_sent_msg_id = None
-                    broadcast_parse_mode = None
-            if notify_chat:
-                try:
-                    # جمع‌کردن کیبورد تأیید + اطلاع‌رسانی
-                    bot.send_message(notify_chat, texts.BROADCAST_CONFIRM_EXPIRED,
-                                     reply_markup=types.ReplyKeyboardRemove())
-                except Exception:
-                    pass
-            # ── تایم‌اوت حالت انتظار پیام (هیچ پیش‌نمایشی ساخته نشده) ──
-            with broadcast_lock:
-                if broadcast_mode and broadcast_started_at and (time.time() - broadcast_started_at > BROADCAST_TIMEOUT):
-                    chat_to_notify = broadcast_admin_chat
-                    set_broadcast_mode(False)
-                    if chat_to_notify:
-                        try:
-                            bot.send_message(chat_to_notify, "⏱️ حالت پخش همگانی به دلیل عدم استفاده، به‌صورت خودکار لغو شد.")
-                        except:
-                            pass
-            # ── تایم‌اوت حالت تبلیغ (انتظار لینک از سوپرادمین) ──
-            ad_notify = None
-            with broadcast_lock:
-                if (broadcast_ad_awaiting_link and broadcast_ad_started_at
-                        and time.time() - broadcast_ad_started_at > BROADCAST_TIMEOUT):
-                    broadcast_ad_awaiting_link = False
-                    broadcast_ad_link = None
-                    broadcast_ad_started_at = None
-                    ad_notify = ADMIN_ID
-            if ad_notify:
-                try:
-                    bot.send_message(ad_notify, "⏱️ حالت تبلیغ به دلیل ارسال نکردن لینک، خودکار لغو شد.",
-                                     reply_markup=types.ReplyKeyboardRemove())
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.error(f"Broadcast watcher error: {e}")
+            broadcast_panel.expire()
+        except Exception:
+            logger.exception("Broadcast watcher error")
+
 
 def _prune_memory_caches(now=None):
     """v5.1: پاک‌سازی کش‌های درون‌حافظه‌ای که برای کاربران غیرفعال می‌مانند.
@@ -11314,24 +10005,12 @@ def start_background_tasks(bot=None):
     except Exception as _e:
         logger.error("vip correction error: %s", _e)
 
-    # ── v3.23: تشخیص پخش همگانی نیمه‌کاره بعد از ری‌استارت/کرش ──
+    # پخش نیمه‌کاره فقط با تأیید دوبارهٔ سوپرادمین از صف ثبت‌شده ادامه می‌یابد.
     try:
-        _bc_st = _bc_state_read()
-        if _bc_st:
-            _mk_resume = types.InlineKeyboardMarkup(row_width=1)
-            _mk_resume.add(
-                types.InlineKeyboardButton("▶️ ادامه از محل قطع", callback_data="bc_resume_go"),
-                types.InlineKeyboardButton("🗑 لغو پخش نیمه‌کاره", callback_data="bc_resume_cancel"),
-            )
-            bot.send_message(ADMIN_ID,
-                "📢 پخش همگانی نیمه‌کاره پیدا شد (به‌خاطر ری‌استارت ربات):\n"
-                f"✅ ارسال‌شده: {to_persian_digits(_bc_st.get('sent', 0) or 0)} از {to_persian_digits(_bc_st.get('total', 0) or 0)}\n"
-                "می‌خواهید از همان‌جا ادامه دهید؟",
-                reply_markup=_mk_resume)
-            logger.info("[v3.23] unfinished broadcast detected (done=%s/%s)",
-                        _bc_st.get('done', 0), _bc_st.get('total', 0))
-    except Exception as _bc_err:
-        logger.error("broadcast resume detect error: %s", _bc_err)
+        if ADMIN_ID:
+            broadcast_panel.offer_resume(ADMIN_ID)
+    except Exception:
+        logger.exception("Broadcast resume detection failed")
 
     # ── v3.11: پاک‌سازی کلیدهای کش کهنهٔ لیدربورد ──
     try:

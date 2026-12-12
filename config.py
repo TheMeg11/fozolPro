@@ -126,9 +126,11 @@ WHEEL_GIF_FILE_IDS = {
 LINK_TUTORIAL_VIDEO_ID = _env("LINK_TUTORIAL_VIDEO_ID", "133609405:7788517008210599681:1:53d2db8a41de22362faca2bb3c433faa754d335b4e870ee990edd78f98b6dba9")
 
 # ====== تنظیمات پخش همگانی ======
-BROADCAST_WORKERS = 8          # ارسال گروهی با صف محدود؛ گیت مرکزی همچنان نرخ امن را enforce می‌کند
-BROADCAST_BATCH_SIZE = 25      # تعداد پیام در هر batch
-BROADCAST_BATCH_DELAY = 0.4    # مکث بین batchها (ثانیه) — برای رعایت rate limit
+# تعداد نخ‌های ارسال، مستقل از نخ‌های هندلر و محدود به ۱ تا ۸
+try:
+    BROADCAST_WORKERS = max(1, min(8, int(_env("BROADCAST_WORKERS", "2"))))
+except ValueError:
+    BROADCAST_WORKERS = 2
 BROADCAST_TIMEOUT = 300        # مدت زمان حالت پخش همگانی (ثانیه)
 
 # ====== تنظیمات XP و سطح‌بندی ======
