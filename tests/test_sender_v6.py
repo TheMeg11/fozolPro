@@ -94,3 +94,81 @@ def test_bulk_rate_setter_does_not_change_interactive_rate():
     assert bot_sender.set_bulk_rate(12.0) == 12.0
     assert bot_sender._gate._base_rate == interactive
     assert bot_sender.sender_speed()["max_bulk_rate"] == 12.0
+
+
+def test_bulk_floor_cooldown_does_not_disable_interactive_sends(monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(bot_sender.time, "monotonic", lambda: clock[0])
+    gate = bot_sender._Gate(2.8, 3, bot_sender.BULK_RATE_MIN)
+    assert gate.note_429(2, bot_sender.BULK) == bot_sender.FLOOR_PAUSE
+    # The real API window applies to everybody.
+    with pytest.raises(bot_sender.RateLimited):
+        gate.acquire(clock[0] + 1, bot_sender.HIGH)
+    clock[0] += 3
+    gate.acquire(clock[0], bot_sender.HIGH)
+    gate.acquire(clock[0], bot_sender.NORMAL)
+    with pytest.raises(bot_sender.RateLimited):
+        gate.acquire(clock[0] + 1, bot_sender.BULK)
+    assert gate.snapshot()["waiting"] == {"high": 0, "normal": 0, "bulk": 0}
+
+
+def test_stop_interrupts_bulk_retry_after_without_another_request(monkeypatch):
+    monkeypatch.setattr(bot_sender, "_gate", bot_sender._Gate(2.8, 3, 2))
+    monkeypatch.setattr(bot_sender, "_light_gate", bot_sender._Gate(4, 4, 2))
+    stop = threading.Event()
+    attempts = []
+
+    def send():
+        attempts.append(1)
+        stop.set()
+        raise bot_sender.RateLimited(60)
+
+    with bot_sender.send_guard(cancel_event=stop), pytest.raises(bot_sender.SendCancelled):
+        bot_sender.gated(send, "copyMessage", level=bot_sender.BULK)
+    assert attempts == [1]
+    assert bot_sender._light_gate.pause_left() <= 61  # not the 120 s bulk cooldown
+    assert bot_sender.gated(lambda: True, "answerCallbackQuery")
+
+
+def test_stop_while_waiting_at_the_gate_releases_the_worker(monkeypatch):
+    gate = bot_sender._Gate(2.8, 3, 2)
+    monkeypatch.setattr(bot_sender, "_gate", gate)
+    gate.note_429(60, bot_sender.BULK)
+    waiting = threading.Event()
+    stop = threading.Event()
+    cancelled = threading.Event()
+    original_wait = gate._cond.wait
+
+    def on_wait(timeout):
+        waiting.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(gate._cond, "wait", on_wait)
+
+    def worker():
+        try:
+            with bot_sender.send_guard(cancel_event=stop):
+                bot_sender.gated(lambda: pytest.fail("unexpected send"), "sendMessage", level=bot_sender.BULK)
+        except bot_sender.SendCancelled:
+            cancelled.set()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    assert waiting.wait(1)
+    stop.set()
+    thread.join(timeout=2)
+    assert cancelled.is_set() and not thread.is_alive()
+    assert gate.snapshot()["waiting"]["bulk"] == 0
+
+
+def test_large_broadcast_prunes_only_expired_chat_pacing_entries(monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(bot_sender.time, "monotonic", lambda: clock[0])
+    pacer = bot_sender._ChatPacer(1)
+    for uid in range(8200):
+        clock[0] += 0.1
+        pacer.wait(uid)
+    assert len(pacer._last) < 100
+    with pytest.raises(bot_sender.RateLimited):
+        pacer.wait(8191, deadline=clock[0])
+    pacer.wait(1, deadline=clock[0])

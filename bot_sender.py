@@ -26,7 +26,8 @@ bot_sender.py — v6.0: اولویت ارسال + کنترل تطبیقی rate-p
     - bulk سقف نرخ جداگانه دارد (پیش‌فرض ۱/ثانیه) تا ظرفیت پاسخ‌دهی آزاد بماند.
   • توقف سراسری (global flood pause): هر ۴۲۹ با retry_after، همهٔ مسیرها را
     (به‌جز خواندنی‌ها) تا پایان پنجره متوقف می‌کند؛ هیچ تلاش موازی‌ای در آن
-    پنجره انجام نمی‌شود → جریمه تمدید نمی‌شود.
+    پنجره انجام نمی‌شود → جریمه تمدید نمی‌شود. مکث احتیاطی طولانی‌تر در کف نرخ
+    فقط برای bulk است؛ پس از retry_after پاسخ‌های ربات دوباره آزادند.
   • بودجهٔ انتظار محدود (inline budget):
     - high/normal: ۱۰ ثانیه (پیش‌فرض) — بیشتر از این، سریع شکست می‌خورد تا
       نخ هندلر آزاد بماند و ربات از دسترس خارج نشود.
@@ -169,19 +170,31 @@ class SendCancelled(Exception):
 
 
 @contextlib.contextmanager
-def send_guard(check):
-    """Recheck a cancellable broadcast after rate-limit waits and before retries."""
+def send_guard(check=None, *, cancel_event=None):
+    """Recheck before dispatch. An optional stop event also interrupts long waits."""
     old = getattr(_tls, "send_guard", None)
+    old_event = getattr(_tls, "cancel_event", None)
     _tls.send_guard = check
+    _tls.cancel_event = cancel_event
     try:
         yield
     finally:
         _tls.send_guard = old
+        _tls.cancel_event = old_event
 
 
 def _check_send_guard():
     check = getattr(_tls, "send_guard", None)
-    if check is not None and not check():
+    event = getattr(_tls, "cancel_event", None)
+    if (event is not None and event.is_set()) or (check is not None and not check()):
+        raise SendCancelled()
+
+
+def _wait_for_retry(delay):
+    event = getattr(_tls, "cancel_event", None)
+    if event is None:
+        time.sleep(delay)
+    elif event.wait(delay):
         raise SendCancelled()
 
 
@@ -243,6 +256,7 @@ class _Gate:
         self._probe_trial_until = 0.0
         self._probe_level = None
         self._pause_until = 0.0
+        self._bulk_pause_until = 0.0
         self._waiting = {HIGH: 0, NORMAL: 0, BULK: 0}
         self._cond = threading.Condition()
 
@@ -266,14 +280,19 @@ class _Gate:
     def acquire(self, deadline: float, level: str = NORMAL, tokens: float = 1.0) -> None:
         """توکن می‌گیرد یا _BudgetExhausted می‌دهد (هرگز بیشتر از بودجه نمی‌خوابد)."""
         is_bulk = level == BULK
+        cancel = getattr(_tls, "cancel_event", None)
         with self._cond:
             self._waiting[level] += 1
             try:
                 while True:
+                    # Never call a general send_guard here: it may do DB I/O under the gate.
+                    if cancel is not None and cancel.is_set():
+                        raise SendCancelled()
                     now = time.monotonic()
                     self._probe_tick(now)
-                    if now < self._pause_until:
-                        left = self._pause_until - now
+                    until = max(self._pause_until, self._bulk_pause_until) if is_bulk else self._pause_until
+                    if now < until:
+                        left = until - now
                         if now + left > deadline:
                             raise _BudgetExhausted(left, "global flood pause")
                         self._cond.wait(timeout=min(left, 1.0))
@@ -298,29 +317,29 @@ class _Gate:
                         need = max(0.0, (tokens - self._bulk_tokens) / max(self._bulk_base, 0.1))
                     else:
                         need = (tokens - self._tokens) / max(self._base_rate, 0.1)
-                    self._cond.wait(timeout=max(0.05, min(need + 0.005, max(0.05, deadline - now), 5.0)))
+                    self._cond.wait(timeout=max(0.05, min(need + 0.005, deadline - now, 1.0 if cancel else 5.0)))
             finally:
                 self._waiting[level] -= 1
                 self._cond.notify_all()
 
-    def note_429(self, retry_after: float | None) -> float:
-        """v6.0: توقف سراسری، کاهش نیمه‌ای و تنظیم زمان probe."""
+    def note_429(self, retry_after: float | None, level: str = BULK) -> float:
+        """Respect Bale's flood window globally, but cool down only bulk at its floor."""
         with self._cond:
             now = time.monotonic()
             pause = min(MAX_429_PAUSE, max(1.0, float(retry_after or DEFAULT_429_WAIT) + 0.5))
-            if self._bulk_base <= BULK_RATE_MIN + 0.01:
-                pause = FLOOR_PAUSE
+            bulk_pause = max(pause, FLOOR_PAUSE) if self._bulk_base <= BULK_RATE_MIN + 0.01 else pause
             self._bulk_base = max(self._bulk_base / 2.0, BULK_RATE_MIN)
             self._probe_wait = min(self._probe_wait * 2.0, PROBE_WAIT_CAP)
             self._last_429 = now
             self._probe_trial_until = 0.0
             self._probe_level = None
             self._pause_until = max(self._pause_until, now + pause)
+            self._bulk_pause_until = max(self._bulk_pause_until, now + bulk_pause)
             self._tokens = 0.0
             self._bulk_tokens = 0.0
             self._ts = now
             self._cond.notify_all()
-            return pause
+            return bulk_pause if level == BULK else pause
 
     def pause_left(self) -> float:
         with self._cond:
@@ -337,6 +356,7 @@ class _Gate:
                 "since_429": round(max(0.0, now - self._last_429), 1),
                 "probe_level": self._probe_level,
                 "pause_left": round(max(0.0, self._pause_until - now), 1),
+                "bulk_pause_left": round(max(0.0, max(self._pause_until, self._bulk_pause_until) - now), 1),
                 "waiting": dict(self._waiting),
             }
 
@@ -434,13 +454,14 @@ class _ChatPacer:
                 if now - last >= self._min:
                     self._last[key] = now
                     if len(self._last) > 8192:  # هرس گاه‌به‌گاه (حافظهٔ سالم)
-                        cutoff = now - 3600.0
+                        # Keeping an hour of stale IDs forced a full scan on every send after 8192.
+                        cutoff = now - self._min
                         self._last = {k: v for k, v in self._last.items() if v > cutoff}
                     return
                 need = self._min - (now - last)
             if deadline is not None and time.monotonic() + need > deadline:
                 raise _BudgetExhausted(need, "chat pacer")
-            time.sleep(min(need, 1.0))
+            _wait_for_retry(min(need, 1.0))
 
 
 _chat_pacer = _ChatPacer(PER_CHAT_SEC)
@@ -531,7 +552,7 @@ def stats_text() -> str:
         f"🚦 گیت تعاملی: {RATE_PER_SEC:.1f}/s | bulk: {g['bulk_rate_per_sec']:.1f}/s "
         f"(پایدار {g['stable_bulk_rate_per_sec']:.1f}/s، probe={g['probe_level']}, "
         f"wait={g['probe_wait']:.0f}s، از 429={g['since_429']:.0f}s) | توقف "
-        f"{g['pause_left']:.1f}s | صف: {g['waiting']}"
+        f"{g['pause_left']:.1f}s | توقف پخش: {g['bulk_pause_left']:.1f}s | صف: {g['waiting']}"
     )
 
 
@@ -596,11 +617,12 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
                     raise
                 attempt += 1
                 _stats.note_429()
-                pause = _gate.note_429(_retry_after_of(exc))
-                _light_gate.note_429(pause)
+                ra = _retry_after_of(exc)
+                pause = _gate.note_429(ra, lvl)
+                _light_gate.note_429(ra, lvl)
                 if attempt > min(2, MAX_429_RETRIES) or time.monotonic() + pause > deadline:
                     raise
-                time.sleep(min(pause, max(0.0, deadline - time.monotonic())))
+                _wait_for_retry(min(pause, max(0.0, deadline - time.monotonic())))
 
     deadline = time.monotonic() + _budget_for(lvl)
     chat_key = _chat_of(params) if is_send else None
@@ -629,8 +651,8 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
                 raise
             attempt += 1
             ra = _retry_after_of(exc)
-            pause = _gate.note_429(ra)
-            _light_gate.note_429(pause)
+            pause = _gate.note_429(ra, lvl)
+            _light_gate.note_429(ra, lvl)
             _stats.note_429(pause)
             left = deadline - time.monotonic()
             if attempt > MAX_429_RETRIES or left <= 0.5 or pause > left:
@@ -641,7 +663,7 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
                 )
                 raise
             log.warning(
-                "[sender] 429 روی %s (تلاش %d از %d) — توقف سراسری %.1fs",
+                "[sender] 429 روی %s (تلاش %d از %d) — مکث پیش از تکرار %.1fs",
                 m, attempt, MAX_429_RETRIES, pause,
             )
-            time.sleep(min(pause, left))
+            _wait_for_retry(min(pause, left))
