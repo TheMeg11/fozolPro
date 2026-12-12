@@ -420,18 +420,30 @@ class BroadcastPanel:
 
         def report(title):
             elapsed = time.monotonic() - started
-            speed = (done - job["done"]) / elapsed if elapsed else 0
+            speed = (counts["ok"] - job["sent"]) / elapsed if elapsed else 0
             return (f"{title}\n👥 {broadcast.TARGETS[job['target']]} — {fa(total)} گیرنده\n"
                     f"✅ ارسال موفق: {fa(counts['ok'])}\n🚫 مسدود: {fa(counts['blocked'])}\n"
                     f"⚠️ خطا: {fa(counts['failed'])}\n📊 پیشرفت: {fa(done * 100 // total)}٪\n"
-                    f"⏱️ زمان: {fa(int(elapsed))} ثانیه | سرعت: {fa(int(speed))} پیام/ثانیه")
+                    f"⏱️ زمان: {fa(int(elapsed))} ثانیه | سرعت: {fa(f'{speed:.2f}')} پیام/ثانیه")
 
         head = "♻️ ادامهٔ پخش از محل قطع" if resumed else "📢 شروع پخش همگانی"
         progress = self.bot.send_message(chat_id, report(head), reply_markup=stop_kb, timeout=REQUEST_TIMEOUT)
         workers = config.BROADCAST_WORKERS
         recipients = broadcast.pending(job["job_id"], page_size=workers * 8)
         pending = set()
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="broadcast") as pool:
+        def update_progress(text):
+            try:
+                self.bot.edit_message_text(text, chat_id, progress.message_id,
+                                           reply_markup=stop_kb, timeout=REQUEST_TIMEOUT)
+            except Exception:
+                log.debug("Broadcast progress edit failed", exc_info=True)
+
+        # Progress I/O must never stall the coordinator and drain its small queue.
+        # One independent worker coalesces slow updates; it is joined before the
+        # final report so an older edit cannot overwrite the final status.
+        update = None
+        with (ThreadPoolExecutor(max_workers=workers, thread_name_prefix="broadcast") as pool,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="broadcast-progress") as updates):
             try:
                 while True:
                     while len(pending) < workers * 2 and not run.stop.is_set():
@@ -450,11 +462,8 @@ class BroadcastPanel:
                                 counts[result] += 1
                     if not run.stop.is_set() and time.monotonic() - last_update >= 5:
                         last_update = time.monotonic()
-                        try:
-                            self.bot.edit_message_text(report("📢 پخش در حال اجرا..."), chat_id,
-                                                       progress.message_id, reply_markup=stop_kb, timeout=REQUEST_TIMEOUT)
-                        except Exception:
-                            log.debug("Broadcast progress edit failed", exc_info=True)
+                        if update is None or update.done():
+                            update = updates.submit(update_progress, report("📢 پخش در حال اجرا..."))
             except Exception:
                 run.stop.set()
                 raise

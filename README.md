@@ -53,7 +53,7 @@ WEBHOOK_WORKERS=4
 # --- ارسال و محدودیت بله (v6.0) ---
 SEND_GATE_RATE_PER_SEC=2.8
 SEND_GATE_BURST=3
-SEND_BULK_RATE_PER_SEC=12
+SEND_BULK_RATE_PER_SEC=16
 SEND_GATE_EDIT_RATE_PER_SEC=4
 SEND_GATE_EDIT_BURST=4
 SEND_GATE_PER_CHAT_SEC=1.0
@@ -63,11 +63,9 @@ SEND_READ_MAX_WAIT=6
 SEND_429_MAX_RETRIES=4
 SEND_429_DEFAULT_WAIT=3
 SEND_429_MAX_PAUSE=120
-SEND_PROBE_WAIT0=120
-SEND_PROBE_WAIT_CAP=600
-SEND_PROBE_TRIAL=30
-SEND_FLOOR_PAUSE=120
-SEND_ROUND_PAUSE=120
+SEND_PROBE_WAIT0=10
+SEND_PROBE_WAIT_CAP=60
+SEND_PROBE_TRIAL=5
 SEND_STATS_LOG_SEC=300
 
 # --- نخ‌ها و پخش همگانی ---
@@ -302,12 +300,11 @@ fozol-pro/
 | `BOT_WORKER_THREADS` | ➖ | `4` | نخ‌های هندلر telebot (پاسخ موازی به کاربران) |
 | `BROADCAST_WORKERS` | ➖ | `2` | نخ‌های ارسال همگانی پنل ربات، مستقل از هندلرهای چت (۱ تا ۸) |
 | `SEND_GATE_RATE_PER_SEC` | ➖ | `2.8` | نرخ کل پیام‌سازها (سقف پایهٔ بله ۳/ثانیه) |
-| `SEND_BULK_RATE_PER_SEC` | ➖ | `12` | نرخ آغازین/سقف لِین پخش همگانی (با probe تطبیقی) |
-| `SEND_BULK_RATE_MIN` | ➖ | `2` | کف نرخ bulk |
-| `SEND_PROBE_WAIT0` / `SEND_PROBE_TRIAL` | ➖ | `120` / `30` | مکث پیش از probe و مدت اعتبارسنجی |
+| `SEND_BULK_RATE_PER_SEC` | ➖ | `16` | نرخ آغازین/سقف لِین پخش همگانی (با probe تطبیقی) |
+| `SEND_PROBE_WAIT0` / `SEND_PROBE_TRIAL` | ➖ | `10` / `5` | فاصلهٔ بازیابی و مدت اعتبارسنجی |
 | `SEND_BULK_MAX_WAIT` | ➖ | `900` | حداکثر بودجهٔ ارسال bulk (ثانیه) |
 | `SEND_INLINE_MAX_WAIT` | ➖ | `10` | حداکثر انتظار یک پاسخ تعاملی (ثانیه) |
-| `SEND_429_MAX_PAUSE` | ➖ | `120` | سقف توقف سراسری پس از ۴۲۹ |
+| `SEND_429_MAX_PAUSE` | ➖ | `120` | سقف زمان انتظار پیش‌فرض ۴۲۹ (زمان اعلام‌شدهٔ بله کوتاه نمی‌شود) |
 | `MEM_SOFT_MB` / `MEM_HARD_MB` | ➖ | `320` / `440` | آستانهٔ بهداشت و ری‌استارت محترمانهٔ حافظه |
 | `MINIAPP_DEMO` | ➖ | `off` | `auto` \| `on` \| `off` |
 | `RATE_LIMIT_PER_MIN` | ➖ | `120` | سقف درخواست API مینی‌اپ برای هر کاربر |
@@ -423,3 +420,5 @@ node --check webapp/app.js
 **سازگاری وابستگی‌ها:** `opentelemetry-api` روی `1.44.0` پین شده؛ نسخهٔ `1.46.0`
 امضای API لاگ را تغییر داده و با FastAPI `0.165.0` پین‌شدهٔ پروژه، هنگام درخواست
 خطای `get_logger()` ایجاد می‌کند.
+
+نرخ هدف پخش بین ۲٫۵ تا ۱۶ پیام در ثانیه است؛ در پاسخ ۴۲۹ سرعت کاهش می‌یابد و پس از ارسال‌های موفق به‌تدریج بازیابی می‌شود. در زمان انتظار اجباری بله یا خطای شبکه، سرعت واقعی می‌تواند کمتر از ۲٫۵ باشد.

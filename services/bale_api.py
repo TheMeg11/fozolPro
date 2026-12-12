@@ -57,17 +57,23 @@ def _raw_call(method: str, timeout: float, files: dict | None, payload: dict) ->
             resp = _session.post(_url(method), data=payload, files=files, timeout=timeout)
         else:
             resp = _session.post(_url(method), json=payload, timeout=timeout)
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            if resp.status_code != 429:
+                raise
+            data = {}  # A gateway can return HTTP 429 with only a Retry-After header.
     except (requests.RequestException, ValueError) as exc:
         log.warning("bale api %s failed: %s", method, exc.__class__.__name__)
         raise BaleApiError("BALE_UNAVAILABLE", "ارتباط با سرور بله برقرار نشد.", 502) from None
-    if resp.status_code == 429 or (isinstance(data, dict) and data.get("error_code") == 429):
-        # به bot_sender واگذار می‌شود: خواندن retry_after، سردکردن گیت، تلاش مجدد
-        try:
-            ra = (data.get("parameters") or {}).get("retry_after")
-        except Exception:
-            ra = None
-        raise bot_sender.RateLimited(retry_after=ra, description=str(data.get("description", ""))[:120])
+    if resp.status_code == 429 or (isinstance(data, dict) and str(data.get("error_code")) == "429"):
+        info = data if isinstance(data, dict) else {}
+        params = info.get("parameters")
+        delay = bot_sender.retry_after_seconds(
+            params.get("retry_after") if isinstance(params, dict) else None,
+            resp.headers.get("Retry-After"),
+        )
+        raise bot_sender.RateLimited(delay, str(info.get("description", ""))[:120])
     if not data.get("ok"):
         desc = str(data.get("description", ""))[:200]
         low = desc.lower()
