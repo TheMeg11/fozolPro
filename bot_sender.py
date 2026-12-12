@@ -1,65 +1,19 @@
-# -*- coding: utf-8 -*-
-"""
-bot_sender.py — v6.0: اولویت ارسال + کنترل تطبیقی rate-probe برای پخش همگانی
-================================================================================
-طبق اعلان رسمی بله (ble.ir/botnews — محدودیت تعاملی):
-  • نرخ پایهٔ ارسال هر ربات: ۳ پیام/ثانیه (بدون نیاز به تعامل کاربران).
-  • نرخ بالاتر فقط با «ظرفیت تعاملی» مجاز است: پیام/کلیک دریافتی از کاربران
-    در پنجرهٔ چندثانیه‌ای، نرخ مجاز را بالا می‌برد.
+"""ارسال مرکزی بله برای ربات و مینی‌اپ.
 
-── چرا v5.0 کافی نبود (بر اساس لاگ واقعی Railway) ──
-لاگ نشان می‌داد با گیت ۲.۵/ثانیه هم ربات در طوفان ۴۲۹ غرق می‌شود:
-  • ۲۸۸ هشدار «۴۲۹ … صبر و تکرار» (retry_after از ۶ تا ۵۳ ثانیه)
-  • throughput واقعی فقط ~۶ پیام در دقیقه (در برابر ۱۵۰ پیام/دقیقهٔ اسمی)
-  • ۴۶ خطای «query is too old» = کالبک‌ها بعد از ۳۰ ثانیه جواب می‌گرفتند
-سه ریشهٔ اصلی:
-  ۱) هر ۴۲۹ انتظارِ retry_after را **درجا داخل نخ هندلر** می‌خوابانید؛ با ۴ نخ
-     هندلر، کل ربات (getUpdates) قفل می‌شد → «پیام دریافت نمی‌کند».
-  ۲) هیچ «توقف سراسری» نبود؛ ۴-۵ نخ هم‌زمان تلاش مجدد می‌کردند (thundering
-     herd) و جریمهٔ بله را دوباره و دوباره تمدید می‌کردند.
-  ۳) گیت هیچ اولویتی نداشت؛ پخش همگانی و حلقه‌های پس‌زمینه همان سطل پاسخ‌های
-     تعاملی کاربر را می‌خوردند → «پاسخ‌ها دیر می‌آید».
-
-── مدل v5.1 ──
-  • سه سطح اولویت: high (پاسخ به کاربر) > normal (اعلان‌ها) > bulk (پخش همگانی)
-    - bulk هرگز توکن نمی‌گیرد اگر حتی یک درخواست high/normal در صف باشد.
-    - bulk سقف نرخ جداگانه دارد (پیش‌فرض ۱/ثانیه) تا ظرفیت پاسخ‌دهی آزاد بماند.
-  • توقف سراسری (global flood pause): هر ۴۲۹ با retry_after، همهٔ مسیرها را
-    (به‌جز خواندنی‌ها) تا پایان پنجره متوقف می‌کند؛ هیچ تلاش موازی‌ای در آن
-    پنجره انجام نمی‌شود → جریمه تمدید نمی‌شود. مکث احتیاطی طولانی‌تر در کف نرخ
-    فقط برای bulk است؛ پس از retry_after پاسخ‌های ربات دوباره آزادند.
-  • بودجهٔ انتظار محدود (inline budget):
-    - high/normal: ۱۰ ثانیه (پیش‌فرض) — بیشتر از این، سریع شکست می‌خورد تا
-      نخ هندلر آزاد بماند و ربات از دسترس خارج نشود.
-    - bulk: ۱۰ دقیقه — پخش همگانی می‌تواند صبر کند (چون نخ هندلر نیست).
-  • v6.0: هر ۴۲۹ نرخ bulk را نصف می‌کند (کف ۲/ثانیه)؛ پس از سکوت، نرخ با
-    probeهای ۴، ۶، ۹ و ۱۲/ثانیه و اعتبارسنجی ۳۰ثانیه‌ای بالا می‌رود.
-  • متدهای خواندنی (getUpdates/getChat/answerCallbackQuery/…) گیت نرخ ندارند؛
-    فقط ۴۲۹ آن‌ها با بودجهٔ کوتاه مدیریت می‌شود تا polling کند نشود.
-  • ۴۰۳ (کاربر ربات را بلاک کرده) و ۴۰۰ هرگز تلاش مجدد نمی‌شوند.
-
-تنظیمات (همهٔ متغیرهای محیطی؛ پیش‌فرض‌ها زیر سقف رسمی بله‌اند):
-  SEND_GATE_RATE_PER_SEC=2.8      نرخ کل پیام‌سازها (پاسخ تعاملی + اعلان + پخش)
-  SEND_GATE_BURST=3               ظرف لحظه‌ای
-  SEND_BULK_RATE_PER_SEC=12       نرخ آغازین/سقف bulk؛ حداقل ۲ پیام/ثانیه
-  SEND_GATE_EDIT_RATE_PER_SEC=4   نرخ ادیت/حذف/تایپینگ
-  SEND_GATE_PER_CHAT_SEC=1.0      حداقل فاصلهٔ دو پیام جدید به یک چت
-  SEND_INLINE_MAX_WAIT=10         بودجهٔ انتظار پاسخ تعاملی (ثانیه)
-  SEND_BULK_MAX_WAIT=900         بودجهٔ انتظار لِین پخش (ثانیه)
-  SEND_429_MAX_RETRIES=4         سقف تلاش مجدد هر فراخوانی
-  SEND_429_MAX_PAUSE=120         سقف توقف سراسری به‌خاطر یک ۴۲۹ (ثانیه)
-  SEND_PROBE_WAIT0=120           مکث اولیه پیش از probe نرخ بعدی
-  SEND_PROBE_TRIAL=30            دورهٔ اعتبارسنجی هر نرخ probe
-
-v6.0: لِین bulk مستقل از سهمیهٔ توکن تعاملی است، ولی در حضور صف high/normal توکن
-نمی‌گیرد. پاسخ‌های تعاملی همچنان با نرخ مستقل ۲.۸/ثانیه اجرا می‌شوند؛ هر ۴۲۹
-ارسال را سراسری متوقف می‌کند و موجب کاهش/آزمون مجدد نرخ bulk می‌شود. تنظیم bulk
-از پنل ادمین و متغیرهای محیطی محدود به سقف ۱۲ پیام/ثانیه است.
+- پیام‌های تعاملی (high/normal) توکن‌های خودشان را دارند. پخش همگانی (bulk)
+  بین درخواست‌ها فاصله می‌گذارد؛ بعد از توقف یا بیکاری توکن انباشته ندارد.
+- نرخ هدف پخش بین ۲٫۵ و ۱۶ است. فقط ۴۲۹ واقعی باعث کاهش نرخ می‌شود، نه
+  مسدودی توسط یک کاربر، اتمام بودجهٔ محلی، تأخیر شبکه یا تعداد گیرندگان.
+- در هر پنجرهٔ محدودیت یک بار کاهش می‌دهیم. پس از retry_after ارسال از سر
+  گرفته می‌شود و با تحویل‌های موفق، نرخ مرحله‌ای تا سقف تنظیم‌شده بالا می‌رود.
+- ادیت و خواندن مثل دریافت آپدیت، صف ارسال پیام را متوقف نمی‌کنند. بودجهٔ
+  انتظار پاسخ‌های تعاملی کوتاه است؛ انتظار پخش با دکمهٔ توقف قطع می‌شود.
 """
 from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import threading
 import time
@@ -84,18 +38,21 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-# ─── تنظیمات (پیش‌فرض = زیر سقف رسمی بله) ───
-# v5.5: حداکثر منطقی — گیت کل ۲.۸ و لِین پخش ۲.۵ پیام/ثانیه (سقف رسمی بله: ۳/ثانیه).
-# v6.0: کنترل تطبیقی مستقل لِین پخش؛ گیت تعاملی همچنان ۲.۸ پیام/ثانیه است.
 MAX_GATE_RATE = 2.9
-MAX_BULK_RATE = 12.0
-BULK_RATE_PER_SEC = max(2.0, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_PER_SEC", 12.0)))
-BULK_RATE_MIN = max(2.0, min(MAX_BULK_RATE, _env_float("SEND_BULK_RATE_MIN", 2.0)))
-PROBE_WAIT0 = max(1.0, _env_float("SEND_PROBE_WAIT0", 120.0))
-PROBE_WAIT_CAP = max(PROBE_WAIT0, _env_float("SEND_PROBE_WAIT_CAP", 600.0))
-PROBE_TRIAL = max(1.0, _env_float("SEND_PROBE_TRIAL", 30.0))
-FLOOR_PAUSE = max(1.0, _env_float("SEND_FLOOR_PAUSE", 120.0))
-ROUND_PAUSE = max(0.0, _env_float("SEND_ROUND_PAUSE", 120.0))
+BULK_RATE_MIN = 2.5
+MAX_BULK_RATE = 16.0
+
+
+def clamp_bulk_rate(value: float) -> float:
+    """Normalize legacy saved/environment values before use or display."""
+    return max(BULK_RATE_MIN, min(MAX_BULK_RATE, value)) if math.isfinite(value) else MAX_BULK_RATE
+
+
+BULK_RATE_PER_SEC = clamp_bulk_rate(_env_float("SEND_BULK_RATE_PER_SEC", MAX_BULK_RATE))
+# These are recovery intervals, not sleeps. Sends continue at the reduced rate.
+PROBE_WAIT0 = max(1.0, _env_float("SEND_PROBE_WAIT0", 10.0))
+PROBE_WAIT_CAP = max(PROBE_WAIT0, _env_float("SEND_PROBE_WAIT_CAP", 60.0))
+PROBE_TRIAL = max(1.0, _env_float("SEND_PROBE_TRIAL", 5.0))
 RATE_PER_SEC = max(0.5, min(MAX_GATE_RATE, _env_float("SEND_GATE_RATE_PER_SEC", 2.8)))
 BURST = max(1, _env_int("SEND_GATE_BURST", 3))
 EDIT_RATE_PER_SEC = max(1.0, _env_float("SEND_GATE_EDIT_RATE_PER_SEC", 4.0))
@@ -126,10 +83,7 @@ _LIGHT_METHODS = {
 
 
 class RateLimited(Exception):
-    """۴۲۹ بله (یا اتمام بودجهٔ انتظار) برای مسیرهایی که از telebot نمی‌آیند.
-
-    caller این خطا را به خطای خودش تبدیل می‌کند؛ متنش کوتاه است تا در لاگ نیاید.
-    """
+    """A Bale 429 from the HTTP client. Local timeouts use _BudgetExhausted."""
 
     def __init__(self, retry_after: float | None = None, description: str = ""):
         self.retry_after = retry_after
@@ -199,147 +153,137 @@ def _wait_for_retry(delay):
 
 
 def _is_rate_limit(exc: BaseException) -> bool:
-    if isinstance(exc, RateLimited):
+    # pyTelegramBotAPI uses .result, requests uses .response. A Response
+    # with HTTP 429 is falsey, so don't test it for truthiness.
+    if isinstance(exc, _BudgetExhausted):
+        return False
+    if isinstance(exc, RateLimited) or str(getattr(exc, "error_code", "")) == "429":
         return True
-    if getattr(exc, "error_code", None) == 429:
-        return True
-    resp = getattr(exc, "response", None)
-    if getattr(resp, "status_code", None) == 429:
-        return True
-    return False
+    return any(getattr(getattr(exc, attr, None), "status_code", None) == 429
+               for attr in ("result", "response"))
 
 
-def _retry_after_of(exc: BaseException) -> float | None:
-    """استخراج retry_after از پاسخ بله (اگر ارسال شده باشد)."""
-    v = getattr(exc, "retry_after", None)
-    if v is not None:
+def retry_after_seconds(*values) -> float | None:
+    for value in values:
         try:
-            return max(0.5, float(v))
+            delay = float(value)
         except (TypeError, ValueError):
-            pass
-    rj = getattr(exc, "result_json", None)
-    if isinstance(rj, dict):
-        try:
-            ra = (rj.get("parameters") or {}).get("retry_after")
-            if ra is not None:
-                return max(0.5, float(ra))
-        except (TypeError, ValueError):
-            pass
+            continue
+        if math.isfinite(delay) and delay > 0:
+            return delay
     return None
 
 
-def _is_retryable(exc: BaseException) -> bool:
-    """فقط 429 (و خطای شبکه که خود telebot مدیریت می‌کند) مستحق تلاش مجدد است.
+def _retry_after_of(exc: BaseException) -> float | None:
+    data = getattr(exc, "result_json", None)
+    params = data.get("parameters") if isinstance(data, dict) else None
+    return retry_after_seconds(
+        getattr(exc, "retry_after", None),
+        params.get("retry_after") if isinstance(params, dict) else None,
+        *((getattr(getattr(exc, attr, None), "headers", None) or {}).get("Retry-After")
+          for attr in ("result", "response")),
+    )
 
-    ۴۰۳ «bot was blocked by the user» و ۴۰۰ «query is too old» تکرارپذیر نیستند؛
-    v5.0 آن‌ها را هم دوباره تلاش می‌کرد و فقط صف را شلوغ می‌کرد.
-    """
-    return _is_rate_limit(exc)
+
+def _retry_delay(retry_after: float | None) -> float:
+    # Never substitute a long, fixed floor pause or shorten a server deadline.
+    return retry_after_seconds(retry_after) or min(DEFAULT_429_WAIT, MAX_429_PAUSE)
 
 
-# ─── گیت ───
 class _Gate:
-    """توکن-باکت thread-safe با اولویت، توقف سراسری و نرخ تطبیقی خودبازیاب."""
+    """Interactive token bucket plus a separate, smooth bulk dispatch clock."""
 
-    # v6.0: گیت تعاملی مستقل می‌ماند؛ bulk از بودجهٔ توکن مستقل و نردبان probe استفاده می‌کند.
     def __init__(self, rate: float, burst: int, bulk_rate: float | None = None):
         self._base_rate = float(rate)
-        self._burst = float(burst)
-        self._tokens = float(burst)
+        self._burst = self._tokens = float(burst)
         self._ts = time.monotonic()
-        self._bulk_base = float(bulk_rate if bulk_rate is not None else BULK_RATE_PER_SEC)
-        self._stable_bulk_base = self._bulk_base
-        self._bulk_tokens = float(burst)
+        self._bulk_limit = clamp_bulk_rate(BULK_RATE_PER_SEC if bulk_rate is None else bulk_rate)
+        self._bulk_base = self._stable_bulk_base = self._bulk_limit
+        self._last_bulk = -math.inf
         self._probe_wait = PROBE_WAIT0
-        self._last_429 = self._ts
-        self._last_probe_success = 0.0
+        self._next_probe = 0.0
         self._probe_trial_until = 0.0
         self._probe_level = None
+        self._last_429 = None
         self._pause_until = 0.0
-        self._bulk_pause_until = 0.0
         self._waiting = {HIGH: 0, NORMAL: 0, BULK: 0}
         self._cond = threading.Condition()
 
-    def _probe_tick(self, now: float) -> None:
-        """v6.0: نردبان افزایشی، فراخوانی فقط زیر شرط گیت."""
-        if self._probe_trial_until and now >= self._probe_trial_until:
-            self._stable_bulk_base = self._bulk_base
-            self._probe_trial_until = 0.0
-            self._probe_level = None
-            self._probe_wait = PROBE_WAIT0
-            self._last_probe_success = now
-        probe_anchor = max(self._last_429, self._last_probe_success)
-        if (not self._probe_trial_until and self._bulk_base < BULK_RATE_PER_SEC
-                and now - probe_anchor >= self._probe_wait):
-            next_rate = next((r for r in (4.0, 6.0, 9.0, 12.0) if r > self._bulk_base), BULK_RATE_PER_SEC)
-            next_rate = min(BULK_RATE_PER_SEC, next_rate)
-            self._bulk_base = next_rate
-            self._probe_level = next_rate
-            self._probe_trial_until = now + PROBE_TRIAL
+    def note_bulk_success(self) -> None:
+        """Recovery needs actual successful traffic, not time spent idle/blocked."""
+        with self._cond:
+            now = time.monotonic()
+            if now < self._pause_until:
+                return
+            if self._probe_level is not None:
+                if now >= self._probe_trial_until:
+                    self._stable_bulk_base = self._bulk_base
+                    self._probe_level = None
+                    self._probe_trial_until = 0.0
+                    self._probe_wait = PROBE_WAIT0
+                    self._next_probe = now + self._probe_wait
+            elif self._bulk_base < self._bulk_limit and now >= self._next_probe:
+                step = next(r for r in (4.0, 6.0, 9.0, 12.0, MAX_BULK_RATE) if r > self._bulk_base)
+                self._bulk_base = self._probe_level = min(self._bulk_limit, step)
+                self._probe_trial_until = now + PROBE_TRIAL
+                self._cond.notify_all()
 
     def acquire(self, deadline: float, level: str = NORMAL, tokens: float = 1.0) -> None:
-        """توکن می‌گیرد یا _BudgetExhausted می‌دهد (هرگز بیشتر از بودجه نمی‌خوابد)."""
-        is_bulk = level == BULK
+        """Reserve a dispatch slot under the lock, never hold it across HTTP."""
         cancel = getattr(_tls, "cancel_event", None)
+        # Give a ready foreground request first turn, without letting a steady
+        # stream of foreground traffic indefinitely starve an independent lane.
+        yield_until = time.monotonic() + 1 / MAX_BULK_RATE
         with self._cond:
             self._waiting[level] += 1
             try:
                 while True:
-                    # Never call a general send_guard here: it may do DB I/O under the gate.
                     if cancel is not None and cancel.is_set():
                         raise SendCancelled()
                     now = time.monotonic()
-                    self._probe_tick(now)
-                    until = max(self._pause_until, self._bulk_pause_until) if is_bulk else self._pause_until
-                    if now < until:
-                        left = until - now
-                        if now + left > deadline:
-                            raise _BudgetExhausted(left, "global flood pause")
-                        self._cond.wait(timeout=min(left, 1.0))
-                        continue
-                    prev_ts = self._ts
-                    rate = self._base_rate
-                    elapsed = max(0.0, now - prev_ts)
-                    self._tokens = min(self._burst, self._tokens + elapsed * rate)
-                    self._ts = now
-                    self._bulk_tokens = min(float(BURST), self._bulk_tokens + elapsed * self._bulk_base)
-                    if is_bulk:
-                        blocked = self._waiting[HIGH] or self._waiting[NORMAL]
-                        if not blocked and self._bulk_tokens >= tokens:
-                            self._bulk_tokens -= tokens
+                    if now < self._pause_until:
+                        ready = self._pause_until
+                    elif level == BULK:
+                        # No burst after a pause. Recompute on every wake so a
+                        # throttle or admin change applies to all waiting workers.
+                        ready = self._last_bulk + tokens / self._bulk_base
+                        if self._waiting[HIGH] or self._waiting[NORMAL]:
+                            ready = max(ready, yield_until)
+                        if now >= ready:
+                            self._last_bulk = now
                             return
-                    elif (level == HIGH or not self._waiting[HIGH]) and self._tokens >= tokens:
-                        self._tokens -= tokens
-                        return
-                    if now >= deadline:
-                        raise _BudgetExhausted(None, "gate budget exhausted")
-                    if is_bulk:
-                        need = max(0.0, (tokens - self._bulk_tokens) / max(self._bulk_base, 0.1))
                     else:
-                        need = (tokens - self._tokens) / max(self._base_rate, 0.1)
-                    self._cond.wait(timeout=max(0.05, min(need + 0.005, deadline - now, 1.0 if cancel else 5.0)))
+                        elapsed = max(0.0, now - self._ts)
+                        self._tokens = min(self._burst, self._tokens + elapsed * self._base_rate)
+                        self._ts = now
+                        if (level == HIGH or not self._waiting[HIGH]) and self._tokens >= tokens:
+                            self._tokens -= tokens
+                            return
+                        ready = now + max(0.05, (tokens - self._tokens) / self._base_rate)
+                    if now >= deadline or self._pause_until > deadline:
+                        raise _BudgetExhausted(ready - now, "gate budget exhausted")
+                    self._cond.wait(timeout=min(ready - now, deadline - now, 1.0 if cancel else 5.0))
             finally:
                 self._waiting[level] -= 1
                 self._cond.notify_all()
 
     def note_429(self, retry_after: float | None, level: str = BULK) -> float:
-        """Respect Bale's flood window globally, but cool down only bulk at its floor."""
+        """Coalesce concurrent 429s. Honor the longest actual retry deadline."""
         with self._cond:
             now = time.monotonic()
-            pause = min(MAX_429_PAUSE, max(1.0, float(retry_after or DEFAULT_429_WAIT) + 0.5))
-            bulk_pause = max(pause, FLOOR_PAUSE) if self._bulk_base <= BULK_RATE_MIN + 0.01 else pause
-            self._bulk_base = max(self._bulk_base / 2.0, BULK_RATE_MIN)
-            self._probe_wait = min(self._probe_wait * 2.0, PROBE_WAIT_CAP)
+            if now >= self._pause_until and level == BULK:
+                if self._bulk_base < self._bulk_limit or self._probe_level is not None:
+                    self._probe_wait = min(self._probe_wait * 2, PROBE_WAIT_CAP)
+                self._bulk_base = self._stable_bulk_base = max(BULK_RATE_MIN, self._bulk_base / 2)
+                self._probe_trial_until = 0.0
+                self._probe_level = None
             self._last_429 = now
-            self._probe_trial_until = 0.0
-            self._probe_level = None
-            self._pause_until = max(self._pause_until, now + pause)
-            self._bulk_pause_until = max(self._bulk_pause_until, now + bulk_pause)
+            self._pause_until = max(self._pause_until, now + _retry_delay(retry_after))
+            self._next_probe = self._pause_until + self._probe_wait
             self._tokens = 0.0
-            self._bulk_tokens = 0.0
             self._ts = now
             self._cond.notify_all()
-            return bulk_pause if level == BULK else pause
+            return self._pause_until - now
 
     def pause_left(self) -> float:
         with self._cond:
@@ -348,42 +292,31 @@ class _Gate:
     def snapshot(self) -> dict:
         with self._cond:
             now = time.monotonic()
-            self._probe_tick(now)
             return {
-                "tokens": round(self._tokens, 2), "bulk_rate_per_sec": round(self._bulk_base, 2),
+                "tokens": round(self._tokens, 2), "gate_rate_per_sec": round(self._base_rate, 2),
+                "bulk_rate_per_sec": round(self._bulk_base, 2),
+                "bulk_limit_per_sec": round(self._bulk_limit, 2),
                 "stable_bulk_rate_per_sec": round(self._stable_bulk_base, 2),
                 "probe_wait": round(self._probe_wait, 1),
-                "since_429": round(max(0.0, now - self._last_429), 1),
+                "since_429": round(now - self._last_429, 1) if self._last_429 is not None else None,
                 "probe_level": self._probe_level,
                 "pause_left": round(max(0.0, self._pause_until - now), 1),
-                "bulk_pause_left": round(max(0.0, max(self._pause_until, self._bulk_pause_until) - now), 1),
                 "waiting": dict(self._waiting),
             }
 
     def set_base_rate(self, rate: float) -> float:
-        """تنظیم نرخ پایه در زمان اجرا (از پنل ادمین). دائمی تحت قفل — رفتار پردازش
-        در حال انجام تغییر نمی‌کند، فقط نرخ شارژ توکن عوض می‌شود. مقادیر نامعتبر
-        به سقف/کف محدود می‌شوند. مقدار جدید را برمی‌گرداند."""
-        v = float(rate)
-        if not (v == v) or v < 0.5 or v > MAX_GATE_RATE:  # v != v → NaN
-            v = max(0.5, min(MAX_GATE_RATE, v if v == v else self._base_rate))
+        value = float(rate)
         with self._cond:
-            self._base_rate = float(v)
-            self._cond.notify_all()
+            if math.isfinite(value):
+                self._base_rate = max(0.5, min(MAX_GATE_RATE, value))
+                self._cond.notify_all()
             return self._base_rate
 
     def set_bulk_rate(self, rate: float) -> float:
-        """تنظیم نرخ لِین پخش در زمان اجرا (از پنل ادمین). مقادیر نامعتبر محدود می‌شوند."""
-        v = float(rate)
-        if not (v == v) or v < 0.2 or v > MAX_BULK_RATE:
-            v = max(0.2, min(MAX_BULK_RATE, v if v == v else self._bulk_base))
-        # v6.0: API نرخ ۰.۲–۱۲ می‌پذیرد، اما نرخ عملیاتی هرگز از کف مطلق ۲ پایین‌تر نمی‌رود.
-        v = max(BULK_RATE_MIN, v)
         with self._cond:
-            self._bulk_base = float(v)
-            self._stable_bulk_base = float(v)
+            self._bulk_limit = clamp_bulk_rate(float(rate))
+            self._bulk_base = self._stable_bulk_base = self._bulk_limit
             self._probe_wait = PROBE_WAIT0
-            self._last_probe_success = time.monotonic()
             self._probe_trial_until = 0.0
             self._probe_level = None
             self._cond.notify_all()
@@ -400,7 +333,7 @@ def set_gate_rate(rate: float) -> float:
 
 
 def set_bulk_rate(rate: float) -> float:
-    """v6.0: تنظیم bulk (۰.۲ تا ۱۲)؛ نرخ گیت تعاملی را تغییر نمی‌دهد."""
+    """تنظیم سقف پخش (۲٫۵ تا ۱۶) بدون تغییر نرخ تعاملی."""
     v = _gate.set_bulk_rate(rate)
     _light_gate.set_bulk_rate(v)
     return v
@@ -412,27 +345,10 @@ def stable_bulk_rate() -> float:
         return float(_gate._stable_bulk_base)
 
 
-def pause_all(seconds: float) -> None:
-    """v6.0: توقف موقت ارسال در هر دو lane (برای فاصلهٔ ساکت بین دورها)."""
-    until = time.monotonic() + max(0.0, float(seconds))
-    for gate in (_gate, _light_gate):
-        with gate._cond:
-            gate._pause_until = max(gate._pause_until, until)
-            gate._cond.notify_all()
-
-
 def sender_speed() -> dict:
-    """وضعیت فعلی نرخ‌ها — برای نمایش در پنل ادمین."""
-    return {
-        "gate_rate_per_sec": round(_gate._base_rate, 2),
-        "bulk_rate_per_sec": round(_gate._bulk_base, 2),
-        "max_gate_rate": MAX_GATE_RATE,
-        "max_bulk_rate": MAX_BULK_RATE,
-        "probe_wait": _gate.snapshot()["probe_wait"],
-        "since_429": _gate.snapshot()["since_429"],
-        "probe_level": _gate.snapshot()["probe_level"],
-        "stable_bulk_rate_per_sec": _gate.snapshot()["stable_bulk_rate_per_sec"],
-    }
+    """One consistent snapshot for the admin panel and broadcast progress."""
+    return {**_gate.snapshot(), "max_gate_rate": MAX_GATE_RATE,
+            "min_bulk_rate": BULK_RATE_MIN, "max_bulk_rate": MAX_BULK_RATE}
 
 
 class _ChatPacer:
@@ -544,15 +460,16 @@ def stats_text() -> str:
     """خلاصهٔ آمار sender — برای /usage ادمین."""
     s = _stats.snapshot()
     g = _gate.snapshot()
+    since = "—" if g["since_429"] is None else f"{g['since_429']:.0f}s"
     return (
         f"📨 ارسال: {s['sent']} | ادیت: {s['edits']} | 429: {s['429']} | خطا: {s['errors']}"
         f" | رد سریع: {s['fast_fails']}\n"
         f"⏱️ انتظار گیت: میانگین {s['wait_avg']:.2f}s | بیشینه {s['wait_max']:.2f}s | "
         f"نرخ ۶۰ثانیهٔ اخیر: {s['rate60']} پیام/دقیقه\n"
-        f"🚦 گیت تعاملی: {RATE_PER_SEC:.1f}/s | bulk: {g['bulk_rate_per_sec']:.1f}/s "
+        f"🚦 گیت تعاملی: {g['gate_rate_per_sec']:.1f}/s | bulk: {g['bulk_rate_per_sec']:.1f}/s "
         f"(پایدار {g['stable_bulk_rate_per_sec']:.1f}/s، probe={g['probe_level']}, "
-        f"wait={g['probe_wait']:.0f}s، از 429={g['since_429']:.0f}s) | توقف "
-        f"{g['pause_left']:.1f}s | توقف پخش: {g['bulk_pause_left']:.1f}s | صف: {g['waiting']}"
+        f"wait={g['probe_wait']:.0f}s، از 429={since}) | توقف "
+        f"{g['pause_left']:.1f}s | صف: {g['waiting']}"
     )
 
 
@@ -566,7 +483,7 @@ def _stats_logger() -> None:
                 "[sender] sent=%d edits=%d 429=%d errors=%d fast_fail=%d wait_avg=%.2fs "
                 "wait_max=%.2fs rate60=%d/min gate=%.1f/s bulk=%.1f/s probe_wait=%.1f pause=%.1fs queue=%s",
                 s["sent"], s["edits"], s["429"], s["errors"], s["fast_fails"],
-                s["wait_avg"], s["wait_max"], s["rate60"], RATE_PER_SEC,
+                s["wait_avg"], s["wait_max"], s["rate60"], g["gate_rate_per_sec"],
                 g["bulk_rate_per_sec"], g["probe_wait"], g["pause_left"], g["waiting"],
             )
 
@@ -592,7 +509,7 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
 
     ۱) طبقه‌بندی متد (پیام‌ساز / سبک / خواندنی) + اولویت نخ
     ۲) گرفتن توکن با اولویت (high > normal > bulk) — bulk هرگز جلوی کاربر را نمی‌گیرد
-    ۳) اجرا؛ در ۴۲۹: توقف سراسری + تلاش مجدد **داخل بودجهٔ زمانی**
+    ۳) اجرا؛ در ۴۲۹: توقف همان دستهٔ درخواست‌ها + تلاش مجدد **داخل بودجهٔ زمانی**
     ۴) خروج از بودجه = خطای سریع (نه خوابِ دقیقه‌ای در نخ هندلر)
 
     do_call: تابع بدون آرگومان که درخواست واقعی را می‌زند.
@@ -613,17 +530,16 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
             try:
                 return do_call()
             except Exception as exc:
-                if not _is_retryable(exc):
+                if not _is_rate_limit(exc):
                     raise
                 attempt += 1
-                _stats.note_429()
-                ra = _retry_after_of(exc)
-                pause = _gate.note_429(ra, lvl)
-                _light_gate.note_429(ra, lvl)
+                pause = _retry_delay(_retry_after_of(exc))
+                _stats.note_429(pause)
                 if attempt > min(2, MAX_429_RETRIES) or time.monotonic() + pause > deadline:
                     raise
                 _wait_for_retry(min(pause, max(0.0, deadline - time.monotonic())))
 
+    gate = _gate if is_send else _light_gate
     deadline = time.monotonic() + _budget_for(lvl)
     chat_key = _chat_of(params) if is_send else None
     attempt = 0
@@ -633,26 +549,24 @@ def gated(do_call, method, params: dict | None = None, level: str | None = None)
         try:
             if is_send:
                 _chat_pacer.wait(chat_key, deadline)
-                _gate.acquire(deadline, lvl)
-            else:
-                _light_gate.acquire(deadline, lvl)
-        except _BudgetExhausted as exc:
+            gate.acquire(deadline, lvl)
+        except _BudgetExhausted:
             _stats.note_fast_fail()
-            raise RateLimited(exc.retry_after, f"budget exhausted on {m}") from None
+            raise
         _stats.note_wait(time.monotonic() - t0)
         try:
             _check_send_guard()
             result = do_call()
+            if lvl == BULK:
+                gate.note_bulk_success()
             _stats.note_ok(is_send)
             return result
         except Exception as exc:
-            if not _is_retryable(exc):
+            if not _is_rate_limit(exc):
                 _stats.note_error()
                 raise
             attempt += 1
-            ra = _retry_after_of(exc)
-            pause = _gate.note_429(ra, lvl)
-            _light_gate.note_429(ra, lvl)
+            pause = gate.note_429(_retry_after_of(exc), lvl)
             _stats.note_429(pause)
             left = deadline - time.monotonic()
             if attempt > MAX_429_RETRIES or left <= 0.5 or pause > left:

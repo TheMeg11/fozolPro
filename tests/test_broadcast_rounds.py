@@ -21,7 +21,6 @@ def isolated_broadcast_db(monkeypatch):
     db.close_all()
     db.migrate()
     monkeypatch.setattr(admin.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(bot_sender, "pause_all", lambda _seconds: None)
     yield
     db.close_all()
     db._resolved_path = None
@@ -144,3 +143,23 @@ def test_network_failures_get_three_delayed_retries_then_round_retries(isolated_
     admin._run_broadcast("test-job", [501], fake_send)
     assert len(calls) == 5  # initial attempt + 3 same-round retries + next round
     assert statuses()[501] == "ok"
+
+
+def test_speed_settings_and_api_enforce_new_bounds(isolated_broadcast_db):
+    from fastapi.testclient import TestClient
+
+    import app as api_module
+
+    app = api_module.create_app()
+    app.dependency_overrides[api_module.admin_user] = lambda: {"user_id": 1}
+    with TestClient(app) as client:
+        for rate in (2.5, 16):
+            response = client.post("/api/admin/broadcast/speed", json={"gate_rate_per_sec": 2.8, "bulk_rate_per_sec": rate})
+            assert response.status_code == 200
+            assert admin.broadcast_speed()["bulk_rate_per_sec"] == rate
+        for rate in (2.4, 16.1):
+            assert client.post("/api/admin/broadcast/speed", json={
+                "gate_rate_per_sec": 2.8, "bulk_rate_per_sec": rate}).status_code == 422
+    db.kv_set("broadcast_bulk_rate", "1.0")
+    admin.apply_saved_broadcast_speed()
+    assert bot_sender.sender_speed()["bulk_rate_per_sec"] == 2.5

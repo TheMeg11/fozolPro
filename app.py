@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+import bot_sender
 import settings
 from auth import InitDataError, validate_init_data
 from services import admin as admin_svc
@@ -162,9 +163,8 @@ class BroadcastIn(BaseModel):
 
 
 class BroadcastSpeedIn(BaseModel):
-    # v6.0: سقف نرخ bulk برابر ۱۲؛ نرخ تعاملی همچنان مستقل است.
-    gate_rate_per_sec: float = Field(ge=0.5, le=2.9)
-    bulk_rate_per_sec: float = Field(ge=0.2, le=12.0)
+    gate_rate_per_sec: float = Field(ge=0.5, le=bot_sender.MAX_GATE_RATE)
+    bulk_rate_per_sec: float = Field(ge=bot_sender.BULK_RATE_MIN, le=bot_sender.MAX_BULK_RATE)
 
 
 class ChatSendIn(BaseModel):

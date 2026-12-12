@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from collections import deque
 from datetime import timedelta
 
 import bot_sender
@@ -285,90 +286,63 @@ def _run_broadcast_once(job_id: str, ids: list[int] | None, send) -> None:
     job = db.row("SELECT text FROM broadcast_jobs WHERE id=?", (job_id,))
     payload_text = job["text"] if job else ""
 
-    def save(uid: int, status: str, error: str | None = None, increment: int = 1) -> None:
+    def save(uid: int, status: str, error: str | None = None) -> None:
         db.execute(
-            "UPDATE broadcast_targets SET status=?, attempts=COALESCE(attempts,0)+?, last_error=?, updated_at=? "
+            "UPDATE broadcast_targets SET status=?, attempts=COALESCE(attempts,0)+1, last_error=?, updated_at=? "
             "WHERE job_id=? AND user_id=?",
-            (status, increment, error, iso(), job_id, uid),
+            (status, error, iso(), job_id, uid),
         )
 
     def progress() -> None:
         counts = {r["status"]: r["n"] for r in db.rows(
             "SELECT status,COUNT(*) AS n FROM broadcast_targets WHERE job_id=? GROUP BY status", (job_id,))}
-        ok = counts.get("ok", 0)
-        failed = max(0, sum(counts.values()) - ok)
-        db.execute("UPDATE broadcast_jobs SET sent=?,failed=? WHERE id=?", (ok, failed, job_id))
+        failed = sum(counts.get(k, 0) for k in ("blocked", "failed_payload", "failed_undelivered"))
+        db.execute("UPDATE broadcast_jobs SET sent=?,failed=? WHERE id=?", (counts.get("ok", 0), failed, job_id))
 
     try:
-        for round_no in range(1, 4):
-            queue = [r["user_id"] for r in db.rows(
+        for _ in range(3):
+            queue = deque((0.0, r["user_id"], 0) for r in db.rows(
                 "SELECT user_id FROM broadcast_targets WHERE job_id=? AND status IN ('pending','failed_network') ORDER BY user_id",
-                (job_id,))]
+                (job_id,)))
             if not queue:
-                break  # R7: دور خالی اجرا نمی‌شود.
-            if round_no > 1:
-                bot_sender.pause_all(bot_sender.ROUND_PAUSE)
-                time.sleep(bot_sender.ROUND_PAUSE)
-                next_rate = min(2.0 * bot_sender.stable_bulk_rate(), bot_sender.MAX_BULK_RATE)
-                bot_sender.set_bulk_rate(next_rate)
+                break
+            # The shared sender already respects Bale's retry_after. Never pause
+            # all bot traffic or overwrite the adaptive speed between rounds.
             executed_rounds += 1
-            for index, uid in enumerate(queue, 1):
+            index = 0
+            while queue:
+                ready, uid, retries = queue.popleft()
+                remaining = ready - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
                 try:
                     send(uid)
-                    save(uid, "ok")
                 except Exception as exc:
                     code = getattr(exc, "code", "")
                     details = getattr(exc, "details", {}) or {}
-                    description = str(details.get("description", ""))
+                    description = str(details.get("description", "")) or str(exc)
                     if code == "BOT_BLOCKED":
-                        save(uid, "blocked", description or str(exc))
+                        save(uid, "blocked", description)
                     elif code == "BALE_RATE_LIMITED":
-                        # gated() همین پیام را داخل بودجهٔ ۹۰۰s retry می‌کند؛ شکست نهایی در دور بعد retry می‌شود.
-                        save(uid, "pending", description or str(exc))
+                        save(uid, "pending", description)
                     elif code == "BALE_UNAVAILABLE":
-                        last_error = str(exc)
-                        retry_attempts = 0
-                        for delay in (2, 4, 8):
-                            time.sleep(delay)
-                            retry_attempts += 1
-                            try:
-                                send(uid)
-                                save(uid, "ok", increment=1 + retry_attempts)
-                                last_error = ""
-                                break
-                            except Exception as retry_exc:
-                                last_error = str(retry_exc)
-                                retry_code = getattr(retry_exc, "code", "")
-                                retry_details = getattr(retry_exc, "details", {}) or {}
-                                retry_desc = str(retry_details.get("description", ""))
-                                if retry_code == "BOT_BLOCKED":
-                                    save(uid, "blocked", retry_desc or str(retry_exc), increment=1 + retry_attempts)
-                                    last_error = ""
-                                    break
-                                if retry_code == "BALE_API_ERROR" and "BUTTON_TYPE_INVALID" in retry_desc:
-                                    log.error("broadcast %s BUTTON_TYPE_INVALID user=%s payload=%r", job_id, uid,
-                                              {"chat_id": uid, "text": payload_text})
-                                    save(uid, "failed_payload", retry_desc, increment=1 + retry_attempts)
-                                    last_error = ""
-                                    break
-                                if retry_code != "BALE_UNAVAILABLE":
-                                    # 429 را برای دور بعد نگه‌دار؛ خطای قطعی/نامشخص را هم بی‌دلیل retry نکن.
-                                    save(uid, "pending" if retry_code == "BALE_RATE_LIMITED" else "failed_network",
-                                         retry_desc or last_error, increment=1 + retry_attempts)
-                                    last_error = ""
-                                    break
-                        if last_error:
-                            save(uid, "failed_network", last_error, increment=4)
+                        save(uid, "failed_network", description)
+                        # Per-recipient backoff only. Finish other ready recipients first.
+                        if retries < 3:
+                            queue.append((time.monotonic() + (2, 4, 8)[retries], uid, retries + 1))
                     elif code == "BALE_API_ERROR" and "BUTTON_TYPE_INVALID" in description:
                         log.error("broadcast %s BUTTON_TYPE_INVALID user=%s payload=%r", job_id, uid,
                                   {"chat_id": uid, "text": payload_text})
                         save(uid, "failed_payload", description)
                     else:
                         log.exception("broadcast %s send failed for user %s", job_id, uid)
-                        save(uid, "failed_network", str(exc))
+                        save(uid, "failed_network", description)
+                else:
+                    save(uid, "ok")
+                index += 1
                 if index % 25 == 0:
                     progress()
-            progress()  # وضعیت به‌روز در پایان هر دور
+            progress()
             stable_rates.append(bot_sender.stable_bulk_rate())
 
         # v6.0: پس از دور سوم هیچ گیرندهٔ باقیمانده‌ای در صف retry باقی نمی‌ماند.
@@ -411,23 +385,20 @@ def _run_broadcast_once(job_id: str, ids: list[int] | None, send) -> None:
                 log.exception("could not send broadcast completion report to superadmin for %s", job_id)
 
 
-# ---------------- v6.0: سرعت ارسال قابل تنظیم از پنل ادمین ----------------
-# مقادیر در جدول settings ذخیره می‌شوند و در استارت‌آپ بازسازی می‌شوند؛ تغییر از
-# پنل لحظتی (زیر قفل گیت) اعمال می‌شود؛ نرخ تعاملی ۲.۸ مستقل از سقف bulk برابر ۱۲ است.
+# سرعت پخش مستقل از پاسخ‌های تعاملی است. سقف انتخابی در kv نگهداری می‌شود.
 _SPEED_KEY_GATE = "broadcast_gate_rate"
 _SPEED_KEY_BULK = "broadcast_bulk_rate"
 
 
 def broadcast_speed() -> dict:
     """وضعیت نرخ‌های ارسال فعلی + مقادیر ذخیره‌شده."""
-    import bot_sender
-
     g = _spd_float(db.kv_get(_SPEED_KEY_GATE), bot_sender.RATE_PER_SEC)
-    b = _spd_float(db.kv_get(_SPEED_KEY_BULK), bot_sender.BULK_RATE_PER_SEC)
+    b = bot_sender.clamp_bulk_rate(_spd_float(db.kv_get(_SPEED_KEY_BULK), bot_sender.BULK_RATE_PER_SEC))
     return {
         "gate_rate_per_sec": round(g, 2),
         "bulk_rate_per_sec": round(b, 2),
         "max_gate_rate": bot_sender.MAX_GATE_RATE,
+        "min_bulk_rate": bot_sender.BULK_RATE_MIN,
         "max_bulk_rate": bot_sender.MAX_BULK_RATE,
         "applied": bot_sender.sender_speed(),
     }
@@ -442,23 +413,18 @@ def _spd_float(value, default: float) -> float:
 
 
 def set_broadcast_speed(gate_rate: float, bulk_rate: float) -> dict:
-    """تنظیم سرعت از پنل ادمین — بشكل لحظتی و محفوظ در دیتابیس.
-
-    # v6.0: bulk از ۰.۲ تا ۱۲ قابل تنظیم است؛ گیت تعاملی جداگانه باقی می‌ماند.
-    """
-    import bot_sender
-
+    """تنظیم سرعت از پنل ادمین — اعمال لحظه‌ای و ذخیره در دیتابیس."""
     try:
         gate_rate = float(gate_rate)
         bulk_rate = float(bulk_rate)
     except (TypeError, ValueError):
-        raise AppError("VALIDATION_ERROR", "مقادیر سرعت باید اعدامی معتبر باشند.", 422)
+        raise AppError("VALIDATION_ERROR", "مقادیر سرعت باید اعدادی معتبر باشند.", 422)
     if not (0.5 <= gate_rate <= bot_sender.MAX_GATE_RATE):
         raise AppError("VALIDATION_ERROR",
                        f"نرخ کل باید بین ۰.۵ و {bot_sender.MAX_GATE_RATE} پیام/ثانیه باشد (زیر نرخ پایهٔ بله).", 422)
-    if not (0.2 <= bulk_rate <= bot_sender.MAX_BULK_RATE):
+    if not (bot_sender.BULK_RATE_MIN <= bulk_rate <= bot_sender.MAX_BULK_RATE):
         raise AppError("VALIDATION_ERROR",
-                       f"نرخ پخش باید بین ۰.۲ و ۱۲ پیام/ثانیه باشد.", 422)
+                       "نرخ پخش باید بین ۲٫۵ و ۱۶ پیام/ثانیه باشد.", 422)
     db.kv_set(_SPEED_KEY_GATE, f"{gate_rate:.2f}")
     db.kv_set(_SPEED_KEY_BULK, f"{bulk_rate:.2f}")
     bot_sender.set_gate_rate(gate_rate)
@@ -469,15 +435,10 @@ def set_broadcast_speed(gate_rate: float, bulk_rate: float) -> dict:
 
 def apply_saved_broadcast_speed() -> None:
     """در استارت‌آپ، مقادیر ذخیره‌شده در دیتابیس را روی گیت اعمال می‌کند."""
-    import bot_sender
-
     try:
-        g = db.kv_get(_SPEED_KEY_GATE)
-        b = db.kv_get(_SPEED_KEY_BULK)
-        if g:
-            bot_sender.set_gate_rate(float(g))
-        if b:
-            bot_sender.set_bulk_rate(float(b))
+        speed = broadcast_speed()
+        bot_sender.set_gate_rate(speed["gate_rate_per_sec"])
+        bot_sender.set_bulk_rate(speed["bulk_rate_per_sec"])
         log.info("broadcast speed restored: %s", bot_sender.sender_speed())
     except Exception:
         log.exception("could not restore saved broadcast speed")

@@ -7,109 +7,84 @@ import pytest
 import bot_sender
 
 
-def test_descending_rates_and_floor_pause(monkeypatch):
+def test_29_successes_overlapping_429_and_floor(monkeypatch):
     now = [10.0]
     monkeypatch.setattr(bot_sender.time, "monotonic", lambda: now[0])
-    gate = bot_sender._Gate(2.8, 3, 12.0)
-    rates = []
-    for _ in range(3):
-        gate.note_429(1)
-        rates.append(gate._bulk_base)
-    assert rates == [6.0, 3.0, 2.0]
-    assert gate.note_429(1) == bot_sender.FLOOR_PAUSE
-    assert gate._bulk_base == 2.0
+    gate = bot_sender._Gate(2.8, 3, 16)
+    for _ in range(29):
+        gate.acquire(now[0] + 1, bot_sender.BULK)
+        gate.note_bulk_success()
+        now[0] += .1
+    assert gate.snapshot()["bulk_rate_per_sec"] == 16
+    for _ in range(4):
+        assert gate.note_429(2) == 2
+    assert gate.snapshot()["bulk_rate_per_sec"] == 8
+    for rate in (4, 2.5, 2.5):
+        now[0] += 2.1
+        assert gate.note_429(2) == 2
+        assert gate.snapshot()["bulk_rate_per_sec"] == rate
+    now[0] += 2.1
+    gate.acquire(now[0] + 1, bot_sender.BULK)
 
 
-def test_ascending_probe_ladder_and_validation(monkeypatch):
-    now = [0.0]
+def test_recovery_requires_success_and_respects_admin_ceiling(monkeypatch):
+    now = [10.0]
     monkeypatch.setattr(bot_sender.time, "monotonic", lambda: now[0])
-    gate = bot_sender._Gate(2.8, 3, 2.0)
-    now[0] = 120.0
-    gate._probe_tick(now[0])
-    assert gate._bulk_base == 4.0
-    assert gate._probe_trial_until == 150.0
-    assert gate._stable_bulk_base == 2.0
-
-    # Each completed level stabilizes, then a fresh probe_wait interval starts.
-    for rate, validated_at, next_probe_at in (
-        (4.0, 150.0, 270.0), (6.0, 300.0, 420.0), (9.0, 450.0, 570.0),
-    ):
-        now[0] = validated_at
-        gate._probe_tick(validated_at)
-        assert gate._stable_bulk_base == rate
-        assert gate._probe_wait == bot_sender.PROBE_WAIT0
-        now[0] = next_probe_at
-        gate._probe_tick(next_probe_at)
-        assert gate._bulk_base > rate
-        assert gate._probe_level == gate._bulk_base
-        assert gate._probe_trial_until == next_probe_at + bot_sender.PROBE_TRIAL
-    now[0] = 600.0
-    gate._probe_tick(now[0])
-    assert gate._bulk_base == 12.0
-    assert gate._stable_bulk_base == 12.0
-
-
-def test_429_during_probe_halves_and_backs_off_probe_wait(monkeypatch):
-    now = [100.0]
-    monkeypatch.setattr(bot_sender.time, "monotonic", lambda: now[0])
-    gate = bot_sender._Gate(2.8, 3, 6.0)
-    gate._probe_level = 6.0
-    gate._probe_trial_until = 130.0
+    gate = bot_sender._Gate(2.8, 3, 9)
     gate.note_429(2)
-    assert gate._bulk_base == 3.0
-    assert gate._probe_trial_until == 0.0
-    assert gate._probe_wait == min(bot_sender.PROBE_WAIT0 * 2, bot_sender.PROBE_WAIT_CAP)
-    for _ in range(5):
-        gate.note_429(2)
-    assert gate._probe_wait == bot_sender.PROBE_WAIT_CAP
-    gate._bulk_base = bot_sender.BULK_RATE_MIN
-    assert gate.note_429(2) == bot_sender.FLOOR_PAUSE
-    assert gate._bulk_base >= bot_sender.BULK_RATE_MIN
+    now[0] += 100
+    assert gate.snapshot()["bulk_rate_per_sec"] == 4.5
+    gate.note_bulk_success()
+    assert gate.snapshot()["bulk_rate_per_sec"] == 6
+    now[0] += bot_sender.PROBE_TRIAL
+    gate.note_bulk_success()
+    now[0] += bot_sender.PROBE_WAIT0
+    gate.note_bulk_success()
+    assert gate.snapshot()["bulk_rate_per_sec"] == 9
+    assert gate.set_bulk_rate(100) == 16
+    assert gate.set_bulk_rate(1) == 2.5
 
 
-def test_bulk_yields_to_waiting_high_request():
-    gate = bot_sender._Gate(2.8, 3, 12.0)
+def test_only_real_429_slows_and_separate_light_gate(monkeypatch):
+    gate = bot_sender._Gate(2.8, 3, 16)
+    light = bot_sender._Gate(4, 4, 16)
+    monkeypatch.setattr(bot_sender, "_gate", gate)
+    monkeypatch.setattr(bot_sender, "_light_gate", light)
+    monkeypatch.setattr(bot_sender, "MAX_429_RETRIES", 0)
+    for error in (ValueError("network"), bot_sender._BudgetExhausted(1), Exception("403")):
+        with pytest.raises(type(error)):
+            bot_sender.gated(lambda error=error: (_ for _ in ()).throw(error), "sendMessage", level=bot_sender.BULK)
+        assert gate.snapshot()["bulk_rate_per_sec"] == 16
+        gate._last_bulk = -float("inf")
+    with pytest.raises(bot_sender.RateLimited):
+        bot_sender.gated(lambda: (_ for _ in ()).throw(bot_sender.RateLimited(2)), "editMessageText", level=bot_sender.BULK)
+    assert gate.pause_left() == 0
+    assert light.pause_left() > 0
+    assert gate.snapshot()["bulk_rate_per_sec"] == 16
+
+
+def test_retry_after_header_and_no_artificial_cap():
+    class Response:
+        status_code = 429
+        def __init__(self):
+            self.headers = {"Retry-After": "300"}
+        def __bool__(self):
+            return False
+    class Error(Exception):
+        result = Response()
+    exc = Error()
+    assert bot_sender._is_rate_limit(exc)
+    assert bot_sender._retry_after_of(exc) == 300
+    gate = bot_sender._Gate(2.8, 3, 16)
+    assert gate.note_429(300) == 300
+
+
+def test_bulk_yields_briefly_but_cannot_starve():
+    gate = bot_sender._Gate(2.8, 3, 16)
     gate._waiting[bot_sender.HIGH] = 1
-    before = gate._bulk_tokens
-    acquired = threading.Event()
-
-    def take_bulk():
-        gate.acquire(time.monotonic() + 2, bot_sender.BULK)
-        acquired.set()
-
-    worker = threading.Thread(target=take_bulk, daemon=True)
-    worker.start()
-    time.sleep(0.05)
-    assert not acquired.is_set()
-    assert gate._bulk_tokens == before
-    with gate._cond:
-        gate._waiting[bot_sender.HIGH] = 0
-        gate._cond.notify_all()
-    worker.join(timeout=1)
-    assert acquired.is_set()
-
-
-def test_bulk_rate_setter_does_not_change_interactive_rate():
-    interactive = bot_sender._gate._base_rate
-    assert bot_sender.set_bulk_rate(12.0) == 12.0
-    assert bot_sender._gate._base_rate == interactive
-    assert bot_sender.sender_speed()["max_bulk_rate"] == 12.0
-
-
-def test_bulk_floor_cooldown_does_not_disable_interactive_sends(monkeypatch):
-    clock = [10.0]
-    monkeypatch.setattr(bot_sender.time, "monotonic", lambda: clock[0])
-    gate = bot_sender._Gate(2.8, 3, bot_sender.BULK_RATE_MIN)
-    assert gate.note_429(2, bot_sender.BULK) == bot_sender.FLOOR_PAUSE
-    # The real API window applies to everybody.
-    with pytest.raises(bot_sender.RateLimited):
-        gate.acquire(clock[0] + 1, bot_sender.HIGH)
-    clock[0] += 3
-    gate.acquire(clock[0], bot_sender.HIGH)
-    gate.acquire(clock[0], bot_sender.NORMAL)
-    with pytest.raises(bot_sender.RateLimited):
-        gate.acquire(clock[0] + 1, bot_sender.BULK)
-    assert gate.snapshot()["waiting"] == {"high": 0, "normal": 0, "bulk": 0}
+    before = time.monotonic()
+    gate.acquire(before + 1, bot_sender.BULK)
+    assert .04 <= time.monotonic() - before < .5
 
 
 def test_stop_interrupts_bulk_retry_after_without_another_request(monkeypatch):
@@ -172,3 +147,22 @@ def test_large_broadcast_prunes_only_expired_chat_pacing_entries(monkeypatch):
     with pytest.raises(bot_sender.RateLimited):
         pacer.wait(8191, deadline=clock[0])
     pacer.wait(1, deadline=clock[0])
+
+
+def test_non_json_http_429_preserves_retry_after(monkeypatch):
+    from services import bale_api
+
+    class Response:
+        status_code = 429
+        headers = None
+
+        def __init__(self):
+            self.headers = {"Retry-After": "240"}
+
+        def json(self):
+            raise ValueError("not JSON")
+
+    monkeypatch.setattr(bale_api._session, "post", lambda *args, **kwargs: Response())
+    with pytest.raises(bot_sender.RateLimited) as error:
+        bale_api._raw_call("sendMessage", 1, None, {"chat_id": 42})
+    assert error.value.retry_after == 240
